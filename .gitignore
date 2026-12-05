@@ -60,3 +60,6 @@ output.html
 # Bulk and scratch kept out of the repo (added 2026-12-05)
 examples/sixdrive12resp/code/.floor_cache*/
 temp/
+
+# Written by hatch_build.py at build time.
+src/rattlesnake/_commit.py

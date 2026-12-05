@@ -11,7 +11,7 @@ Created on Mon Dec 16 07:18:19 2024
 
 import os
 
-from rattlesnake.environment.abstract_interactive_control_law import (
+from rattlesnake.control_laws.abstract_interactive_control_law import (
     AbstractControlLawUI,
     AbstractControlLawComputation,
 )
@@ -42,9 +42,11 @@ class PseudoinverseUI(AbstractControlLawUI):
         self.window.setWindowTitle("The ULTIMATE Control Law")
         self.rcond_map = np.logspace(-9, 0, 1001)
         try:
-            rcond = float(environment_parameters.control_python_function_parameters)
+            rcond = float(
+                environment_parameters.control_script_data.control_parameters["rcond"]
+            )
             index = np.argmin(abs(rcond - self.rcond_map))
-        except ValueError:
+        except (KeyError, TypeError, ValueError):
             index = 0
         self.window.rcond_slider.setValue(index)
         self.slider_callback()

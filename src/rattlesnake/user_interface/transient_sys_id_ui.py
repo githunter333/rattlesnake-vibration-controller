@@ -11,10 +11,10 @@ from rattlesnake.utilities import (
     DIRECTORY,
     GlobalCommands,
     db2scale,
-    load_control_module,
     rms_time,
     load_time_history,
 )
+from rattlesnake.control_laws.control_law_utilities import load_control_module
 from rattlesnake.environment.environment_utilities import EnvironmentType
 from rattlesnake.environment.transient_sys_id_environment import (
     DEFAULT_CONTROL_FUNCTION,
@@ -24,7 +24,7 @@ from rattlesnake.environment.transient_sys_id_environment import (
     TransientMetadata,
     TransientInstructions,
 )
-from rattlesnake.environment.abstract_interactive_control_law import (  # noqa: E402 pylint: disable=wrong-import-position
+from rattlesnake.control_laws.abstract_interactive_control_law import (  # noqa: E402 pylint: disable=wrong-import-position
     AbstractControlLawComputation,
     ControlLawUICommands,
 )
@@ -793,9 +793,9 @@ class TransientUI(SysIdEnvironmentUI):
                 for function in inspect.getmembers(self.python_control_module)
                 if (
                     inspect.isfunction(function[1])
+                    and not inspect.isgeneratorfunction(function[1])
                     and len(inspect.signature(function[1]).parameters) >= 6
                 )
-                or inspect.isgeneratorfunction(function[1])
                 or (
                     inspect.isclass(function[1])
                     and all(
@@ -854,8 +854,8 @@ class TransientUI(SysIdEnvironmentUI):
         except AttributeError:
             return
         if inspect.isgeneratorfunction(function):
-            self.control_function_type = 1
-        elif inspect.isclass(function) and issubclass(
+            return  # Generator control laws are no longer supported
+        if inspect.isclass(function) and issubclass(
             function, AbstractControlLawComputation
         ):
             self.control_function_type = 3

@@ -26,7 +26,6 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
-import inspect
 import threading
 import multiprocessing as mp
 import multiprocessing.sharedctypes  # pylint: disable=unused-import
@@ -43,8 +42,15 @@ import scipy.signal as sig
 from rattlesnake.environment.random_vibration_sys_id_utilities import (
     load_specification,
 )
-from rattlesnake.environment.abstract_interactive_control_law import (
-    AbstractControlLawComputation,
+from rattlesnake.control_laws.control_law_utilities import (
+    ControlLawType,
+    ControlParameters,
+    check_control_parameters,
+    control_law_uses_time_data,
+    get_control_law_environment_type,
+    get_control_law_type,
+    load_control_module,
+    parse_control_parameter_entries,
 )
 from rattlesnake.environment.environment_utilities import (
     EnvironmentType,
@@ -64,11 +70,10 @@ from rattlesnake.utilities import (
     RattlesnakeError,
     VerboseMessageQueue,
     db2scale,
-    load_control_module,
     worksheet_cell_str,
     _direction_map,
 )
-from rattlesnake.environment.abstract_interactive_control_law import ControlLawCommands
+from rattlesnake.control_laws.abstract_interactive_control_law import ControlLawCommands
 from rattlesnake.process.data_collector import (
     Acceptance,
     AcquisitionType,
@@ -114,8 +119,49 @@ CONTROL_AVERAGING_COEFFICIENT_LABEL = "Control Exponential Averaging Coefficient
 # head of a queue.  Raise this only to deliberately trade freshness for fewer
 # discarded updates.
 SPECTRAL_QUEUE_DEPTH = 1
-DEFAULT_CONTROL_SCRIPT = "rattlesnake.environment.random_vibration_sys_id_control_law"
+DEFAULT_CONTROL_SCRIPT = "rattlesnake.control_laws.random_vibration_sys_id_control_law"
 DEFAULT_CONTROL_FUNCTION = "pseudoinverse_control"
+# Arguments the environment passes by keyword to every control law function.
+# Extra parameters are declared as keyword-only arguments (after "*") and are
+# passed with them as keyword arguments.  Class-based control laws inherit from
+# AbstractControlClass and declare their extras in __init__ in the same way.
+CONTROL_FUNCTION_ARGUMENTS = (
+    "specification",
+    "warning_levels",
+    "abort_levels",
+    "transfer_function",
+    "noise_response_cpsd",
+    "noise_reference_cpsd",
+    "sysid_response_cpsd",
+    "sysid_reference_cpsd",
+    "multiple_coherence",
+    "frames",
+    "total_frames",
+    "last_response_cpsd",
+    "last_output_cpsd",
+)
+
+
+# Integer codes stored in control_python_function_type by files saved before
+# control_script_data was introduced.  Code 1 was the removed generator type.
+_LEGACY_CONTROL_TYPES = {
+    0: ControlLawType.FUNCTION,
+    2: ControlLawType.CLASS,
+    3: ControlLawType.INTERACTIVE_CLASS,
+}
+
+
+def _legacy_control_type(value):
+    """Converts a legacy control_python_function_type code to a ControlLawType"""
+    try:
+        return _LEGACY_CONTROL_TYPES[int(value)]
+    except KeyError:
+        if int(value) == 1:
+            raise RattlesnakeError(
+                "This file uses a generator control law; generator control laws are "
+                "no longer supported"
+            ) from None
+        raise RattlesnakeError(f"Unknown legacy control law type {value}") from None
 
 
 # region Commands
@@ -175,10 +221,7 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
         cpsd_overlap,
         percent_lines_out,
         allow_automatic_aborts,
-        control_python_script,
-        control_python_function,
-        control_python_function_type,
-        control_python_function_parameters,
+        control_script_data: ControlParameters,
         control_channel_indices,
         output_channel_indices,
         specification_frequency_lines,
@@ -223,10 +266,7 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
         )
         self.response_transformation_matrix = response_transformation_matrix
         self.reference_transformation_matrix = output_transformation_matrix
-        self.control_python_script = control_python_script
-        self.control_python_function = control_python_function
-        self.control_python_function_type = control_python_function_type
-        self.control_python_function_parameters = control_python_function_parameters
+        self.control_script_data = control_script_data
         self.control_channel_indices = control_channel_indices
         self.output_channel_indices = output_channel_indices
         self.specification_frequency_lines = specification_frequency_lines
@@ -461,53 +501,68 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             )
 
     def _validate_control_law(self):
-        if not self.control_python_script:
+        control_script_data = self.control_script_data
+        if not control_script_data.control_script:
             raise RattlesnakeError(
-                f"{self.environment_name} has no control_python_script set"
+                f"{self.environment_name} has no control_script_data.control_script set"
             )
-        if not self.control_python_function:
+        if not control_script_data.control_object:
             raise RattlesnakeError(
-                f"{self.environment_name} has no control_python_function set"
+                f"{self.environment_name} has no control_script_data.control_object set"
             )
 
         try:
-            module = load_control_module(self.control_python_script)
+            module = load_control_module(control_script_data.control_script)
         except Exception as e:
             raise RattlesnakeError(
                 f"{self.environment_name} could not load control script "
-                f"{self.control_python_script}: {e}"
+                f"{control_script_data.control_script}: {e}"
             ) from e
 
-        function = getattr(module, self.control_python_function, None)
+        function = getattr(module, control_script_data.control_object, None)
         if function is None:
             raise RattlesnakeError(
                 f"{self.environment_name} control script "
-                f"{self.control_python_script} has no function or class "
-                f"named {self.control_python_function}"
+                f"{control_script_data.control_script} has no function or class "
+                f"named {control_script_data.control_object}"
             )
 
-        if inspect.isgeneratorfunction(function):
-            actual_type = 1
-        elif inspect.isclass(function) and issubclass(
-            function, AbstractControlLawComputation
-        ):
-            actual_type = 3
-        elif inspect.isclass(function):
-            actual_type = 2
-        else:
-            if not callable(function):
-                raise RattlesnakeError(
-                    f"{self.environment_name} control function "
-                    f"{self.control_python_function} is not callable"
-                )
-            actual_type = 0
-
-        if actual_type != self.control_python_function_type:
+        if not callable(function):
             raise RattlesnakeError(
-                f"{self.environment_name} control_python_function_type "
-                f"({self.control_python_function_type}) does not match what "
-                f"{self.control_python_function} actually is (detected type "
+                f"{self.environment_name} control function "
+                f"{control_script_data.control_object} is not callable"
+            )
+        actual_type = get_control_law_type(function)
+        if actual_type != ControlLawType.FUNCTION:
+            declared_type = get_control_law_environment_type(function)
+            if declared_type != CONTROL_TYPE:
+                declared = (
+                    "does not declare an environment"
+                    if declared_type is None
+                    else f"is declared for {declared_type}, not {CONTROL_TYPE}"
+                )
+                raise RattlesnakeError(
+                    f"{self.environment_name} control law class "
+                    f"{control_script_data.control_object} {declared}.  Control law "
+                    "classes must give their __init__ a keyword-only environment_type "
+                    f"argument defaulting to {CONTROL_TYPE}."
+                )
+
+        if actual_type != control_script_data.control_type:
+            raise RattlesnakeError(
+                f"{self.environment_name} control_script_data.control_type "
+                f"({control_script_data.control_type}) does not match what "
+                f"{control_script_data.control_object} actually is (detected type "
                 f"{actual_type}); reload the control script"
+            )
+
+        problems = check_control_parameters(
+            function, control_script_data.control_parameters
+        )
+        if problems:
+            raise RattlesnakeError(
+                f"{self.environment_name} control parameters do not match "
+                f"{control_script_data.control_object}: " + "; ".join(problems)
             )
 
     # endregion
@@ -583,14 +638,15 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             netcdf_group_handle.control_exponential_averaging_coefficient = (
                 self.control_exponential_averaging_coefficient
             )
-        netcdf_group_handle.control_python_script = self.control_python_script
-        netcdf_group_handle.control_python_function = self.control_python_function
-        netcdf_group_handle.control_python_function_type = (
-            self.control_python_function_type
-        )
-        netcdf_group_handle.control_python_function_parameters = (
-            self.control_python_function_parameters
-        )
+        # Control law
+        control_grp = netcdf_group_handle.createGroup("control_parameters")
+        if self.control_script_data.control_type is not None:
+            control_grp.control_type = self.control_script_data.control_type.value
+        control_grp.control_script = self.control_script_data.control_script or ""
+        control_grp.control_object = self.control_script_data.control_object or ""
+        control_grp_params = control_grp.createGroup("control_extra_parameters")
+        for key, value in self.control_script_data.control_parameters.items():
+            setattr(control_grp_params, key, value)
         netcdf_group_handle.allow_automatic_aborts = (
             1 if self.allow_automatic_aborts else 0
         )
@@ -708,11 +764,8 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             percent_lines_out = netcdf_group_handle.percent_lines_out
         else:
             percent_lines_out = 0.1
-        control_python_script = netcdf_group_handle.control_python_script
-        control_python_function = netcdf_group_handle.control_python_function
-        control_python_function_type = netcdf_group_handle.control_python_function_type
-        control_python_function_parameters = (
-            netcdf_group_handle.control_python_function_parameters
+        control_script_data = cls._load_control_script_data_from_netcdf(
+            netcdf_group_handle
         )
         allow_automatic_aborts = bool(netcdf_group_handle.allow_automatic_aborts)
         control_averaging_type = getattr(
@@ -777,10 +830,7 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             cpsd_overlap=cpsd_overlap,
             percent_lines_out=percent_lines_out,
             allow_automatic_aborts=allow_automatic_aborts,
-            control_python_script=control_python_script,
-            control_python_function=control_python_function,
-            control_python_function_type=control_python_function_type,
-            control_python_function_parameters=control_python_function_parameters,
+            control_script_data=control_script_data,
             control_channel_indices=control_channel_indices,
             output_channel_indices=output_channel_indices,
             specification_frequency_lines=specification_frequency_lines,
@@ -790,6 +840,55 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             response_transformation_matrix=response_transformation_matrix,
             output_transformation_matrix=reference_transformation_matrix,
             sysid_metadata=sysid_metadata,
+        )
+
+    @staticmethod
+    def _load_control_script_data_from_netcdf(netcdf_group_handle) -> ControlParameters:
+        """Reads the control law information from a netCDF group
+
+        Files saved before control_script_data was introduced store the control
+        law as control_python_* attributes; these are converted.  For those
+        files the control law type is re-detected from the script when it can be
+        loaded, since the default control laws have changed from functions to
+        classes.
+        """
+        if "control_parameters" in netcdf_group_handle.groups:
+            control_grp = netcdf_group_handle.groups["control_parameters"]
+            control_type = (
+                ControlLawType(control_grp.control_type)
+                if "control_type" in control_grp.ncattrs()
+                else None
+            )
+            control_parameters = {}
+            if "control_extra_parameters" in control_grp.groups:
+                control_grp_params = control_grp.groups["control_extra_parameters"]
+                for key in control_grp_params.ncattrs():
+                    control_parameters[key] = getattr(control_grp_params, key)
+            return ControlParameters(
+                control_script=control_grp.control_script,
+                control_object=control_grp.control_object,
+                control_type=control_type,
+                control_parameters=control_parameters,
+            )
+
+        # Legacy file
+        control_script = netcdf_group_handle.control_python_script
+        control_object = netcdf_group_handle.control_python_function
+        try:
+            control_type = get_control_law_type(
+                getattr(load_control_module(control_script), control_object)
+            )
+        except RattlesnakeError:
+            raise
+        except Exception:  # pylint: disable=broad-exception-caught
+            control_type = _legacy_control_type(
+                netcdf_group_handle.control_python_function_type
+            )
+        return ControlParameters(
+            control_script=control_script,
+            control_object=control_object,
+            control_type=control_type,
+            control_parameters=netcdf_group_handle.control_python_function_parameters,
         )
 
     @classmethod
@@ -844,7 +943,9 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             "# Function or class name within the Python Script that will serve as the control law",
         )
         worksheet.cell(15, 1, "Control Parameters:")
-        worksheet.cell(15, 3, "# Extra parameters used in the control law")
+        worksheet.cell(
+            15, 3, '# key=value pairs, one per cell, e.g. "rcond=1e-10"'
+        )
         worksheet.cell(16, 1, "Control Channels (1-based):")
         worksheet.cell(17, 1, "Sigma Clipping")
         worksheet.cell(
@@ -898,12 +999,14 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             worksheet.cell(11, 2, self.percent_lines_out)
         if self.allow_automatic_aborts is not None:
             worksheet.cell(12, 2, "Y" if self.allow_automatic_aborts else "N")
-        if self.control_python_script is not None:
-            worksheet.cell(13, 2, self.control_python_script)
-        if self.control_python_function is not None:
-            worksheet.cell(14, 2, self.control_python_function)
-        if self.control_python_function_parameters is not None:
-            worksheet.cell(15, 2, self.control_python_function_parameters)
+        if self.control_script_data.control_script is not None:
+            worksheet.cell(13, 2, self.control_script_data.control_script)
+        if self.control_script_data.control_object is not None:
+            worksheet.cell(14, 2, self.control_script_data.control_object)
+        for idx, (key, value) in enumerate(
+            self.control_script_data.control_parameters.items()
+        ):
+            worksheet.cell(15, idx + 2, f"{key}={value}")
         if self.control_channel_indices is not None:
             for idx, channel_ind in enumerate(self.control_channel_indices):
                 col_idx = idx + 2
@@ -1014,21 +1117,30 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             worksheet_cell_str(worksheet.cell(12, 2).value).upper() == "Y"
         )
 
-        control_python_script = (
+        control_script = (
             worksheet.cell(13, 2).value
             if worksheet.cell(13, 2).value is not None
             else ""
         )
-        control_python_function = (
+        control_object = (
             worksheet.cell(14, 2).value
             if worksheet.cell(14, 2).value is not None
             else ""
         )
-        control_python_function_parameters = (
-            worksheet.cell(15, 2).value
-            if worksheet.cell(15, 2).value is not None
-            else ""
-        )
+        # Control parameters are key=value entries, one per cell, ending at the
+        # first blank or comment cell
+        control_parameter_entries = []
+        column_index = 2
+        while True:
+            value = worksheet.cell(15, column_index).value
+            if value is None or (
+                isinstance(value, str)
+                and (value.strip() == "" or value.strip().startswith("#"))
+            ):
+                break
+            control_parameter_entries.append(str(value))
+            column_index += 1
+        control_parameters = parse_control_parameter_entries(control_parameter_entries)
         control_channel_indices = []
         column_index = 2
         while True:
@@ -1066,22 +1178,18 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
         )
 
         # Find python module type
-        if control_python_script:
-            python_control_module = load_control_module(control_python_script)
-            function = getattr(python_control_module, control_python_function)
-            control_python_function_type = None
-            if inspect.isgeneratorfunction(function):
-                control_python_function_type = 1
-            elif inspect.isclass(function) and issubclass(
-                function, AbstractControlLawComputation
-            ):
-                control_python_function_type = 3
-            elif inspect.isclass(function):
-                control_python_function_type = 2
-            else:
-                control_python_function_type = 0
+        if control_script:
+            python_control_module = load_control_module(control_script)
+            function = getattr(python_control_module, control_object)
+            control_type = get_control_law_type(function)
         else:
-            control_python_function_type = None
+            control_type = None
+        control_script_data = ControlParameters(
+            control_script=control_script,
+            control_object=control_object,
+            control_type=control_type,
+            control_parameters=control_parameters,
+        )
 
         coord_dtype = np.dtype([("node", "<u8"), ("direction", "i1")])
         if response_transformation_matrix is not None:
@@ -1119,10 +1227,7 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             cpsd_overlap=cpsd_overlap,
             percent_lines_out=percent_lines_out,
             allow_automatic_aborts=allow_automatic_aborts,
-            control_python_script=control_python_script,
-            control_python_function=control_python_function,
-            control_python_function_type=control_python_function_type,
-            control_python_function_parameters=control_python_function_parameters,
+            control_script_data=control_script_data,
             control_channel_indices=control_channel_indices,
             output_channel_indices=output_channel_indices,
             specification_frequency_lines=None,
@@ -1243,6 +1348,8 @@ class RandomVibrationQueues:
         self.updated_spectral_quantities_queue = mp.Queue(
             maxsize=SPECTRAL_QUEUE_DEPTH
         )
+        # Measurement time data from the collector for control laws that use it
+        self.time_data_for_analysis_queue = mp.Queue()
         self.cpsd_to_generate_queue = mp.Queue()
         self.log_file_queue = log_file_queue
 
@@ -1389,8 +1496,28 @@ class RandomVibrationEnvironment(SysIdEnvironment):
             (ControlLawCommands.UPDATE_INTERACTIVE_CONTROL_PARAMETERS, parameters),
         )
 
-    def get_data_collector_metadata(self):
-        """Gets relevant metadata for the data collector process"""
+    def control_law_uses_time_data(self) -> bool:
+        """True if the selected control law wants measurement time data"""
+        control_script_data = self.environment_metadata.control_script_data
+        try:
+            control_law = getattr(
+                load_control_module(control_script_data.control_script),
+                control_script_data.control_object,
+            )
+        except Exception:  # pylint: disable=broad-exception-caught
+            return False
+        return control_law_uses_time_data(control_law)
+
+    def get_data_collector_metadata(self, send_time_data: bool = False):
+        """Gets relevant metadata for the data collector process
+
+        Parameters
+        ----------
+        send_time_data : bool, optional
+            If True, the collector also sends the time data of each accepted
+            frame to the data analysis process for the control law.  The
+            default is False.
+        """
         num_channels = self.environment_metadata.number_of_channels
         response_channel_indices = self.environment_metadata.response_channel_indices
         reference_channel_indices = self.environment_metadata.reference_channel_indices
@@ -1432,6 +1559,7 @@ class RandomVibrationEnvironment(SysIdEnvironment):
             kurtosis_buffer_length=kurtosis_buffer_length,
             response_transformation_matrix=self.environment_metadata.response_transformation_matrix,
             reference_transformation_matrix=self.environment_metadata.reference_transformation_matrix,
+            send_time_data=send_time_data,
         )
 
     def get_signal_generation_metadata(self):
@@ -1603,7 +1731,10 @@ class RandomVibrationEnvironment(SysIdEnvironment):
     def send_interactive_command(self, command):
         """General method that can be used by an interactive UI object to pass commands and data to
         its corresponding computation object"""
-        if self.environment_metadata.control_python_function_type == 3:  # Interactive
+        if (
+            self.environment_metadata.control_script_data.control_type
+            == ControlLawType.INTERACTIVE_CLASS
+        ):
             self.queue_container.data_analysis_command_queue.put(
                 self.environment_name,
                 (ControlLawCommands.SEND_INTERACTIVE_COMMAND, command),
@@ -1644,12 +1775,14 @@ class RandomVibrationEnvironment(SysIdEnvironment):
         self.collector_shutdown_achieved = False
         self.spectral_shutdown_achieved = False
         self.analysis_shutdown_achieved = False
-        # Set up the collector
+        # Set up the collector, sending time data if the control law uses it
         self.queue_container.collector_command_queue.put(
             self.environment_name,
             (
                 DataCollectorCommands.INITIALIZE_COLLECTOR,
-                self.get_data_collector_metadata(),
+                self.get_data_collector_metadata(
+                    send_time_data=self.control_law_uses_time_data()
+                ),
             ),
         )
 
@@ -1954,6 +2087,7 @@ def random_vibration_process(
             ping_alive_event,
             shutdown_event,
         ),
+        kwargs={"time_data_in_queue": queue_container.time_data_for_analysis_queue},
     )
     analysis_proc.start()
     siggen_proc = new_process(
@@ -1982,6 +2116,7 @@ def random_vibration_process(
             queue_container.gui_update_queue,
             shutdown_event,
         ),
+        kwargs={"time_data_out_queue": queue_container.time_data_for_analysis_queue},
     )
 
     collection_proc.start()

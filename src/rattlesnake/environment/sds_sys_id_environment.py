@@ -46,9 +46,8 @@ from rattlesnake.environment.environment_utilities import (
 )
 from rattlesnake.environment.sds_sys_id_metadata import (
     SDSMetadata,
-    ControlLawType,
-    ControlParameters,
 )
+from rattlesnake.control_laws.control_law_utilities import ControlLawType, ControlParameters
 from rattlesnake.environment.sds_sys_id_utilities import (
     SDSQueues,
     SDSCommands,
@@ -75,7 +74,7 @@ from rattlesnake.utilities import (
 )
 
 
-from rattlesnake.environment.abstract_interactive_control_law import (
+from rattlesnake.control_laws.abstract_interactive_control_law import (
     AbstractControlLawComputation,
     ControlLawCommands,
 )
@@ -245,10 +244,10 @@ class SDSEnvironment(SysIdEnvironment):
         # Load in the control law
         if (
             self.environment_metadata.control_script_data.control_script
-            == "rattlesnake.environment.sds_sys_id_control_law"
+            == "rattlesnake.control_laws.sds_sys_id_control_law"
         ):
             self.control_module = importlib.import_module(
-                "rattlesnake.environment.sds_sys_id_control_law"
+                "rattlesnake.control_laws.sds_sys_id_control_law"
             )
         else:
             self.control_module = load_python_module(

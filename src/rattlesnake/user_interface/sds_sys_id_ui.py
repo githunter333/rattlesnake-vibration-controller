@@ -14,10 +14,9 @@ from rattlesnake.environment.sds_sys_id_metadata import (
     SRSDisplacementType,
     SDSParameters,
     SpecParameters,
-    ControlLawType,
-    ControlParameters,
     convert_decay_strategy,
 )
+from rattlesnake.control_laws.control_law_utilities import ControlLawType, ControlParameters
 from rattlesnake.engine import RattlesnakeController
 from rattlesnake.environment.sds_sys_id_utilities import (
     octspace,
@@ -999,11 +998,11 @@ class SDSUI(SysIdEnvironmentUI):
 
         """
         # print(f"Select Python Spec: {filename=}, {default=}, {clicked=}")
-        if default or filename == "rattlesnake.environment.sds_sys_id_control_law":
+        if default or filename == "rattlesnake.control_laws.sds_sys_id_control_law":
             self.python_control_module = importlib.import_module(
-                "rattlesnake.environment.sds_sys_id_control_law"
+                "rattlesnake.control_laws.sds_sys_id_control_law"
             )
-            filename = "rattlesnake.environment.sds_sys_id_control_law"
+            filename = "rattlesnake.control_laws.sds_sys_id_control_law"
         else:
             if filename is None or not os.path.isfile(filename):
                 filename, _ = QtWidgets.QFileDialog.getOpenFileName(
