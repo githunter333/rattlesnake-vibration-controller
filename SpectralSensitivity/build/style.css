@@ -1,0 +1,18 @@
+body{font-family:Calibri,"Helvetica Neue",Arial,sans-serif;font-size:10.5pt;line-height:1.4;color:#1a1a1a;max-width:none;margin:0}
+header{text-align:center;margin-bottom:18pt} h1.title{font-size:20pt;margin:0 0 4pt} .subtitle{font-size:12pt;color:#444;margin:0} .date{color:#666}
+h1{font-size:14pt;color:#1F3864;margin:16pt 0 6pt;break-after:avoid}
+table{border-collapse:collapse;margin:6pt 0 10pt;font-size:9.5pt;break-inside:avoid}
+th,td{border:1px solid #a6a6a6;padding:2pt 6pt;text-align:left} th{background:#E8EEF4}
+math[display=block]{margin:6pt 0} p,li{orphans:3;widows:3}
+h2{font-size:12pt;color:#1F3864;margin:12pt 0 4pt;break-after:avoid}
+.box{break-before:page;border:1.2px solid #1F3864;background:#F2F5F9;padding:4pt 10pt;margin:10pt 0;break-inside:auto}
+.box table{background:#fff}
+.box p{break-inside:avoid}
+
+figure{margin:8pt 0;text-align:center;break-inside:avoid}
+figure img{display:block;margin:0 auto}
+figcaption{font-size:.92em;margin-top:2pt}
+
+.abstract{margin:14pt 6% 0;break-after:page}
+.abstract p{text-align:left}
+.abstract .abstract-title{text-align:center;font-weight:bold;font-size:1.05em;margin-bottom:4pt}

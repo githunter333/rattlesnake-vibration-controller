@@ -56,3 +56,7 @@ output.html
 # came from bzwink/rattlesnake-band-average and were held back from this public
 # fork until 2026-11-10, when their author approved publishing them; they are
 # now tracked like the rest of the set.
+
+# Bulk and scratch kept out of the repo (added 2026-12-05)
+examples/sixdrive12resp/code/.floor_cache*/
+temp/
