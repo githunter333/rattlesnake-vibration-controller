@@ -52,6 +52,10 @@ from rattlesnake.control_laws.control_law_utilities import (
     load_control_module,
     parse_control_parameter_entries,
 )
+from rattlesnake.control_laws.legacy_control_class import (
+    is_legacy_wrapper,
+    legacy_parameters,
+)
 from rattlesnake.environment.environment_utilities import (
     EnvironmentType,
 )
@@ -884,11 +888,19 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             control_type = _legacy_control_type(
                 netcdf_group_handle.control_python_function_type
             )
+        control_parameters = netcdf_group_handle.control_python_function_parameters
+        try:
+            if is_legacy_wrapper(
+                getattr(load_control_module(control_script), control_object)
+            ):
+                control_parameters = legacy_parameters([control_parameters])
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass  # Script not available here; ControlParameters converts the text
         return ControlParameters(
             control_script=control_script,
             control_object=control_object,
             control_type=control_type,
-            control_parameters=netcdf_group_handle.control_python_function_parameters,
+            control_parameters=control_parameters,
         )
 
     @classmethod
@@ -1140,7 +1152,6 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
                 break
             control_parameter_entries.append(str(value))
             column_index += 1
-        control_parameters = parse_control_parameter_entries(control_parameter_entries)
         control_channel_indices = []
         column_index = 2
         while True:
@@ -1183,7 +1194,17 @@ class RandomVibrationMetadata(SysIdEnvironmentMetadata):
             function = getattr(python_control_module, control_object)
             control_type = get_control_law_type(function)
         else:
+            function = None
             control_type = None
+        # A law written for the old constructor reads its parameters from the
+        # text of the cell itself ("name: value" lines, comma lists, ...); any
+        # other law takes key=value entries
+        if is_legacy_wrapper(function):
+            control_parameters = legacy_parameters(control_parameter_entries)
+        else:
+            control_parameters = parse_control_parameter_entries(
+                control_parameter_entries
+            )
         control_script_data = ControlParameters(
             control_script=control_script,
             control_object=control_object,

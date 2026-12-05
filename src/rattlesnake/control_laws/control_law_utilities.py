@@ -34,6 +34,10 @@ from rattlesnake.control_laws.abstract_control_law import AbstractControlClass
 from rattlesnake.control_laws.abstract_interactive_control_law import (
     AbstractControlLawComputation,
 )
+from rattlesnake.control_laws.legacy_control_class import (
+    LEGACY_PARAMETER_ARGUMENT,
+    with_legacy_control_classes,
+)
 from rattlesnake.environment.environment_utilities import EnvironmentType
 from rattlesnake.utilities import RattlesnakeError, load_python_module
 
@@ -379,7 +383,7 @@ def discover_control_laws(
     control_laws = []
     for module_name in module_names:
         try:
-            module = importlib.import_module(module_name)
+            module = with_legacy_control_classes(importlib.import_module(module_name))
         except Exception as e:  # pylint: disable=broad-exception-caught
             problems.append(f"{module_name}: {e}")
             continue
@@ -481,11 +485,14 @@ def load_control_module(control_script):
     Returns
     -------
     module
-        The loaded module.
+        The loaded module.  If it defines random-vibration control-law
+        classes written for the old constructor, a copy of its namespace with
+        those classes wrapped to run on the current one (see
+        rattlesnake.control_laws.legacy_control_class).
     """
     if not control_script.endswith(".py") and not os.path.isfile(control_script):
-        return importlib.import_module(control_script)
-    return load_python_module(control_script)
+        return with_legacy_control_classes(importlib.import_module(control_script))
+    return with_legacy_control_classes(load_python_module(control_script))
 
 
 def get_control_law_type(control_law) -> ControlLawType:
@@ -633,10 +640,14 @@ class ControlParameters:
                 self.control_parameters = parse_control_parameter_entries(
                     control_parameters.splitlines()
                 )
-            except ValueError as e:
-                print(
-                    f"Could not interpret legacy extra_parameters as key=value pairs: {e}"
+            except ValueError:
+                # Not key=value lines: the text of an old-style law's extra
+                # parameters, passed on whole (see legacy_control_class).  A
+                # law that does not take it is reported by
+                # check_control_parameters rather than silently given nothing.
+                text = control_parameters.strip()
+                self.control_parameters = (
+                    {LEGACY_PARAMETER_ARGUMENT: text} if text else {}
                 )
-                self.control_parameters = {}
         else:
             self.control_parameters = control_parameters
