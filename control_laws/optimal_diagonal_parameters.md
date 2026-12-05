@@ -82,7 +82,7 @@ called coherence squared (gamma^2); a cap of 0.95 is gamma^2 = 0.9025.
 | `error_threshold_db` | 4 | `1.0` | do not refine a line whose buzz solution is already within this many dB of target |
 | `max_drive_coherence` | 5 | `0.95` | cap (0-1) on the magnitude of pairwise drive coherence, |X_ij|/sqrt(X_ii X_jj) (so 0.95 is gamma^2 0.9025), between SDP-solved drives; 1.0 disables it |
 | `startup_test_level_cap_db` | 7 | `-9.0` | ceiling on the very first command, dB relative to the spec trace (0 = full match) |
-| `error_domain` | 8 | `'linear'` | 'linear' (0) or 'db' (1) objective; legacy strings give 0 or 1, the named form also 'linear'/'db' |
+| `error_domain` | 8 | `'linear'` | 'linear' (0), 'db' (1) or 'relative' (2) objective; the named form also 'linear'/'db'/'relative' |
 | `n_irls_passes` | 9 | `2` | reweighting passes of the dB objective |
 | `drive_rcond` | 10 | `2.0` | fast law: drive directions below this multiple of the plant's singular-value spread are dropped (negative = absolute ratio) |
 | `response_trim_gain` | 11 | `0.0` | fraction of the measured response error folded into the target each cycle (0 = trim off) |

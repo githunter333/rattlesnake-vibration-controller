@@ -427,7 +427,14 @@ class optimal_diagonal_control_fast(optimal_diagonal_control):
         f_reg = self.reg * np.sum(np.abs(X) ** 2)
         g_reg = 2 * self.reg * X
 
-        if self.error_domain == 'db':
+        if self.error_domain == 'relative':
+            # f = sum (w (yhat - y))^2 with the base class's fixed relative weights,
+            # w = mean(y)/y: least squares on (yhat - y)/y, on the linear scale.
+            w = _base_module._relative_weights(y_target)
+            resid = w * (Ydiag - y_target)
+            f_fit = np.sum(resid ** 2)
+            dfdy = 2.0 * w * resid
+        elif self.error_domain == 'db':
             # f = sum (C ln(yhat/y))^2, C = 10/ln10.  df/dyhat = 2 C^2
             # ln(yhat/y) / yhat.  Guarded: a bin can pass through yhat = 0.
             Yc = np.maximum(Ydiag, _DB_FLOOR)
@@ -868,7 +875,7 @@ class optimal_diagonal_control_fast(optimal_diagonal_control):
                 #     accuracy: capping afterwards breaks the inter-drive cancellation the solve
                 #     relied on).
                 #   0: off.
-                if (self.db_coherence_guard and self.error_domain == 'db'
+                if (self.db_coherence_guard and self.error_domain in ('db', 'relative')
                         and self.max_drive_coherence < 1.0
                         and self._max_drive_coherence_of(X) > self.max_drive_coherence + 1e-6):
                     if self.db_coherence_guard == 2:

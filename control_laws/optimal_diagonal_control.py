@@ -349,9 +349,32 @@ def _magnitude(s):
 
 def _as_error_domain(s):
     word = s.strip().lower()
-    if word in ('linear', 'db'):
+    if word in ('linear', 'db', 'relative'):
         return word
-    return 'linear' if float(s) == 0 else 'db'
+    if word == 'rel':
+        return 'relative'
+    v = float(s)
+    return 'linear' if v == 0 else ('relative' if v == 2 else 'db')
+
+
+# 'relative' objective: sum_m [w_m (yhat_m - y_m)]^2 with FIXED w_m = mean(y)/y_m, i.e. least
+# squares on the relative error (yhat - y)/y, scaled by mean(y) so the problem stays on the
+# linear objective's scale and self.reg keeps its meaning.  Every channel counts alike, as in
+# 'db', but abandoning a channel costs at most mean(y)^2 per channel, so it does not chase
+# channels the plant cannot reach the way 'db' does.  Weights are clipped to a 60 dB span
+# either way so a channel with a near-zero target cannot take over the line.
+_REL_WEIGHT_CLIP = (1e-3, 1e3)
+
+
+def _relative_weights(y_target):
+    y = np.asarray(y_target, dtype=float)
+    pos = y > 0
+    if not np.any(pos):
+        return np.ones_like(y)
+    ybar = float(np.mean(y[pos]))
+    w = np.ones_like(y)
+    w[pos] = ybar/y[pos]
+    return np.clip(w, *_REL_WEIGHT_CLIP)
 
 
 class Param:
@@ -423,8 +446,10 @@ _BASE_PARAMS = [
           'ceiling on the very first command, dB relative to the spec trace (0 = full match)'),
     # 'linear' (default) gives up the channels the plant cannot reach; 'db' spreads the
     # error across every channel instead, which is not what this rig wants.  notes/optimal_diagonal_history.md#defaults
+    # 'relative' (2) weights each channel by 1/its target, fixed: every channel counts alike
+    # but a channel that cannot be reached costs a bounded amount.  See _relative_weights.
     Param('error_domain', 'linear', _as_error_domain, 7,
-          "'linear' (0) or 'db' (1) objective; legacy strings give 0 or 1, the named form also 'linear'/'db'"),
+          "'linear' (0), 'db' (1) or 'relative' (2) objective; the named form also 'linear'/'db'/'relative'"),
     Param('n_irls_passes', 2, lambda s: max(0, _as_int(s)), 8,
           'reweighting passes of the dB objective'),
     # Drive-subspace restriction for the FACTORED path only -- see
@@ -792,6 +817,8 @@ class optimal_diagonal_control:
         # first pass is a real IRLS step rather than a wasted one.
         if self.error_domain == 'db' and X_warm is not None:
             w = self._irls_weights(H, X_warm, y_target)
+        elif self.error_domain == 'relative':
+            w = _relative_weights(y_target)          # fixed, one pass
         else:
             w = np.ones(M)
         n_passes = 1 + (self.n_irls_passes if self.error_domain == 'db' else 0)
