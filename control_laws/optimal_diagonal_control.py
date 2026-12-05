@@ -227,6 +227,20 @@ _FRF_DIVERGENCE_LIMIT = 10.0
 _DEADLOCK_ESCAPE_DB = 20.0
 _DEADLOCK_ESCAPE_CALLS = 10
 
+# DIAGNOSTIC INSTRUMENTATION of the per-bin SDP, off unless ODC_SDP_DUMP names a
+# directory.  With it set, every bin solve appends one JSON line of features
+# (conditioning, scale, FRF movement, outcome) and every bin whose solve raised
+# has its exact (H, y, w) saved so it can be replayed off-line.  Nothing here
+# runs when the variable is unset, and the solve itself is untouched either way.
+_ODC_DUMP_DIR = os.environ.get('ODC_SDP_DUMP') or None
+
+# EXPERIMENT, off unless ODC_SDP_SCALE is set: non-dimensionalise EVERY bin before the
+# main solve (H/sigma_1, y/mean(y)) instead of only the bins that have already failed.
+# Same problem, same self.reg, same constraints -- only the units change.  Kept behind a
+# variable so the shipped default behaviour is bit-identical until a closed-loop run says
+# otherwise.  See the 2026-11-16 investigation note.
+_ODC_SDP_SCALE = bool(os.environ.get('ODC_SDP_SCALE'))
+
 
 def _diag_congruence(H, X):
     """diag(H X H^H) per frequency line, real, shape (F, M).
@@ -810,6 +824,18 @@ class optimal_diagonal_control:
                 self._build_sdp_problem(M, N)
             self._sdp_shape = (M, N)
 
+        # ODC_SDP_SCALE: solve the identical problem in non-dimensional units.  The
+        # coherence cap and X >> 0 are scale-invariant, so only the objective moves,
+        # and X is converted back at the end.
+        a_s = b_s = 1.0
+        if _ODC_SDP_SCALE:
+            a = float(np.linalg.norm(H, 2))
+            b = float(np.mean(y_target))
+            if np.isfinite(a) and a > 0 and np.isfinite(b) and b > 0:
+                a_s, b_s = a, b
+                H = H/a
+                y_target = np.asarray(y_target)/b
+
         W_unweighted = [np.outer(H[m, :], H[m, :].conj()) for m in range(M)]
 
         # Pass 0 is unweighted unless a previous solution for this bin is in
@@ -823,6 +849,7 @@ class optimal_diagonal_control:
             w = np.ones(M)
         n_passes = 1 + (self.n_irls_passes if self.error_domain == 'db' else 0)
 
+        _dump = self._dump_begin(H, y_target, X_warm) if _ODC_DUMP_DIR else None
         Xf = None
         for _ in range(n_passes):
             for m in range(M):
@@ -831,11 +858,19 @@ class optimal_diagonal_control:
             try:
                 self._sdp_prob.solve(solver=cp.CLARABEL, warm_start=True)
                 X_try = self._sdp_X.value
+                if _dump is not None:
+                    _dump['status'] = self._sdp_prob.status
+                    _dump['passes'] = _dump['passes'] + 1
                 if X_try is None:
+                    if _dump is not None:
+                        _dump['no_value'] = True
                     print(f"[optimal_diagonal_control] SDP solve returned no value, "
                           f"status={self._sdp_prob.status!r} -- retrying scaled", flush=True)
                     break
             except Exception as e:
+                if _dump is not None:
+                    _dump['exc'] = type(e).__name__
+                    _dump['exc_msg'] = str(e)[:300]
                 print(f"[optimal_diagonal_control] SDP solve raised {type(e).__name__}: {e} "
                       f"-- retrying scaled", flush=True)
                 break
@@ -850,6 +885,10 @@ class optimal_diagonal_control:
             Hpinv = np.linalg.pinv(H, rcond=1e-15)
             Yspec = np.diag(y_target).astype(complex)
             Xf = Hpinv @ Yspec @ Hpinv.conj().T
+        if _dump is not None:
+            self._dump_finish(_dump, H, y_target, w, Xf)
+        if a_s != 1.0 or b_s != 1.0:
+            Xf = Xf*(b_s/a_s**2)
         return Xf
 
     def _retry_scaled(self, H, y_target, w):
@@ -900,6 +939,87 @@ class optimal_diagonal_control:
             return None
         self.n_sdp_retries += 1
         return Xs*(b/a**2)
+
+    # ------------------------------------------------------------------
+    # ODC_SDP_DUMP instrumentation.  Both helpers are called only when the
+    # environment variable is set, and neither touches anything the solve reads.
+    # ------------------------------------------------------------------
+    def _dump_begin(self, H, y_target, X_warm):
+        s = np.linalg.svd(H, compute_uv=False)
+        smax, smin = float(s[0]), float(s[-1])
+        yt = np.asarray(y_target, dtype=float)
+        pos = yt[yt > 0]
+        f = int(getattr(self, '_dump_line', -1))
+        rel_init = rel_cache = None
+        frf_held = None
+        H0 = getattr(self, 'H_initial', None)
+        if H0 is not None and 0 <= f < H0.shape[0]:
+            den = float(np.linalg.norm(H0[f]))
+            if den > 0:
+                rel_init = float(np.linalg.norm(H - H0[f])/den)
+            frf_held = bool(np.array_equal(H, H0[f]))
+        Hc = getattr(self, 'H_cache', None)
+        if Hc is not None and 0 <= f < Hc.shape[0]:
+            den = float(np.linalg.norm(Hc[f]))
+            if den > 0:
+                rel_cache = float(np.linalg.norm(H - Hc[f])/den)
+        refined = None
+        sr = getattr(self, 'sdp_refined', None)
+        if sr is not None and 0 <= f < sr.shape[0]:
+            refined = bool(sr[f])
+        return {
+            'call': int(getattr(self, '_n_calls', -1)),
+            'line': f,
+            'M': int(H.shape[0]), 'N': int(H.shape[1]),
+            'svals': [float(v) for v in s],
+            'cond': (smax/smin) if smin > 0 else float('inf'),
+            'smax': smax, 'smin': smin,
+            'hfro': float(np.linalg.norm(H)),
+            'y_mean': float(yt.mean()), 'y_max': float(yt.max()),
+            'y_min_pos': float(pos.min()) if pos.size else 0.0,
+            'y_zeros': int((yt <= 0).sum()),
+            'x_scale': (float(yt.mean())/smax**2) if smax > 0 else float('inf'),
+            'reg': float(self.reg),
+            'refined': refined,
+            'rel_init': rel_init, 'rel_cache': rel_cache, 'frf_held': frf_held,
+            'warm_trace': (float(np.real(np.trace(X_warm)))
+                           if X_warm is not None else None),
+            'n_fail0': int(self.n_solver_failures),
+            'n_retry0': int(self.n_sdp_retries),
+            'status': None, 'exc': None, 'exc_msg': None,
+            'no_value': False, 'passes': 0,
+            't0': time.perf_counter(),
+        }
+
+    def _dump_finish(self, d, H, y_target, w, Xf):
+        import json
+        d['solve_s'] = time.perf_counter() - d.pop('t0')
+        d['retried'] = bool(int(self.n_sdp_retries) > d['n_retry0'])
+        d['pinv'] = bool(int(self.n_solver_failures) > d['n_fail0'])
+        d['failed'] = bool(d['exc'] or d['no_value'])
+        d['x_trace'] = (float(np.real(np.trace(Xf))) if Xf is not None else None)
+        try:
+            os.makedirs(_ODC_DUMP_DIR, exist_ok=True)
+            n = int(getattr(self, '_dump_n', 0))
+            self._dump_n = n + 1
+            if n == 0:
+                H0 = getattr(self, 'H_initial', None)
+                np.savez_compressed(
+                    os.path.join(_ODC_DUMP_DIR, 'context.npz'),
+                    H_initial=(np.zeros(0) if H0 is None else H0),
+                    y_diag_target=np.asarray(getattr(self, 'y_diag_target',
+                                                     np.zeros(0))))
+            with open(os.path.join(_ODC_DUMP_DIR, 'bins.jsonl'), 'a') as fh:
+                fh.write(json.dumps(d) + '\n')
+            if d['failed'] or n % 40 == 0:
+                tag = 'fail' if d['failed'] else 'ok'
+                np.savez_compressed(
+                    os.path.join(_ODC_DUMP_DIR,
+                                 'bin_%s_c%05d_l%05d.npz' % (tag, d['call'], d['line'])),
+                    H=np.asarray(H), y=np.asarray(y_target), w=np.asarray(w))
+        except Exception as e:                       # never let a dump kill a run
+            print('[optimal_diagonal_control] dump failed: %s: %s'
+                  % (type(e).__name__, e), flush=True)
 
     def _err_db(self, H_clean, indices):
         """Per-bin max-over-channel dB diagonal error for the given bin
@@ -1125,6 +1245,7 @@ class optimal_diagonal_control:
     def _solve_line(self, H_clean, f):
         """Solve line f against the current FRF, keeping the running solve-time average."""
         ts = time.perf_counter()
+        self._dump_line = f     # read only by the ODC_SDP_DUMP instrumentation
         X = self._solve_one_bin(H_clean[f], self._eff_target(f), X_warm=self.output_cpsd[f])
         dt = time.perf_counter() - ts
         # Running average of one solve.  The law's FIRST solve is left out:
