@@ -502,6 +502,13 @@ _BASE_PARAMS = [
     # alone decide, set max_bins_per_update high (e.g. 400).
     Param('max_solve_ms_per_update', 0.0, _non_negative, 20,
           'time budget per call in ms of line solving (0 = off; the line cap alone applies)'),
+    # GUARD 1's limit (see _reject_diverged_frf).  On a softening plant a mode that moves
+    # onto a line where the system ID had no resonance raises |H| there 30-40x (RC plate,
+    # 8 %: 1004-1026 Hz, ratio 34-42), and the default 10 then hands the law the system-ID
+    # FRF on exactly those lines, 30 dB too weak, so it overdrives them.  Raise it for a
+    # plant that is known to move; 0 turns the guard off.
+    Param('frf_divergence_limit', _FRF_DIVERGENCE_LIMIT, _non_negative, 26,
+          'live FRF lines whose relative change from the system ID exceeds this revert to the system ID (0 = guard off)'),
 ]
 
 
