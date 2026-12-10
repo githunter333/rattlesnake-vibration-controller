@@ -63,3 +63,8 @@ temp/
 
 # Written by hatch_build.py at build time.
 src/rattlesnake/_commit.py
+
+# RC plate example: rebuilt by build_spec.py, run outputs, plant frequency logs
+examples/rc_plate/barc_response_spec.npz
+examples/rc_plate/runs/
+examples/rc_plate/models/*_softening.csv
