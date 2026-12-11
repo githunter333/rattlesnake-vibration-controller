@@ -26,10 +26,12 @@ response the law is handed each call (already referred to full level), smoothed 
 exponential average (error_smoothing).
 
   optimal diagonal -> Broyden   once at least handoff_min_calls have run in this mode and the
-                                smoothed error fell by less than handoff_tol_db over the last
-                                handoff_window calls.
+                                smoothed error changed by less than handoff_tol_db, EITHER way,
+                                over the last handoff_window calls (flat; a rising error is the
+                                plant still moving, not convergence -- 10 Dec 2026 the one-sided
+                                test handed off mid-softening at -3 and 0 dB).
   Broyden -> optimal diagonal   on a test-level change, or if the smoothed error rises more than
-                                revert_db above its value at the hand-off (after
+                                revert_db above the best value it reached since the hand-off (after
                                 revert_grace_calls). After a revert, no new hand-off until the
                                 next level change.
 
@@ -51,7 +53,7 @@ PARAMETERS (named form, "name: value" separated by ';' or new lines)
 ----------
   handoff_min_calls   60    calls in optimal-diagonal mode before a hand-off is considered
   handoff_window      30    calls over which the improvement is measured
-  handoff_tol_db      0.05  a fall in smoothed error smaller than this over the window = converged
+  handoff_tol_db      0.05  |change| in smoothed error over the window below this = converged
   revert_db           0.5   Broyden error rise that sends control back
   revert_grace_calls  20    calls after a hand-off before revert_db is checked
   error_smoothing     0.1   weight of the newest call in the smoothed error
@@ -142,12 +144,13 @@ class optimal_diagonal_then_broyden:
         self.history = []
         self.err_ema = None
         self.err_at_handoff = None
+        self.err_best = None
         self.handoff_blocked = False
         self.n_handoffs = 0
         self.n_calls = 0
         self._last_out = None
         print(f'[optimal_diagonal_then_broyden] hand-off after >= {self.handoff_min_calls} calls when '
-              f'the smoothed band error falls < {self.handoff_tol_db:g} dB over {self.handoff_window} '
+              f'the smoothed band error changes < {self.handoff_tol_db:g} dB (either way) over {self.handoff_window} '
               f'calls; revert at +{self.revert_db:g} dB; optimal diagonal parameters: '
               f'{odf_text or "(defaults)"}; Broyden parameters: {broyden_text!r}; '
               f'{len(self.bands)} bands', flush=True)
@@ -220,6 +223,7 @@ class optimal_diagonal_then_broyden:
             b.n_cycles = 0
             self.broyden = b
             self.err_at_handoff = self.err_ema
+            self.err_best = self.err_ema
             self.n_handoffs += 1
         else:
             self.broyden = None
@@ -244,15 +248,18 @@ class optimal_diagonal_then_broyden:
         if (self.mode == 'odf' and not self.handoff_blocked and self._last_out is not None
                 and last_output_cpsd is not None and self.calls_in_mode >= self.handoff_min_calls
                 and len(self.history) > self.handoff_window
-                and self.history[-1 - self.handoff_window] - self.history[-1] < self.handoff_tol_db):
+                and abs(self.history[-1 - self.handoff_window] - self.history[-1]) < self.handoff_tol_db):
             self._switch('broyden', f'converged: {self.history[-1 - self.handoff_window]:.2f} -> '
                                     f'{self.history[-1]:.2f} dB over {self.handoff_window} calls')
         elif (self.mode == 'broyden' and self.calls_in_mode > self.revert_grace_calls
-              and self.err_at_handoff is not None and self.err_ema is not None
-              and self.err_ema > self.err_at_handoff + self.revert_db):
+              and self.err_best is not None and self.err_ema is not None
+              and self.err_ema > self.err_best + self.revert_db):
             self.handoff_blocked = True
-            self._switch('odf', f'error rose {self.err_ema - self.err_at_handoff:+.2f} dB since the '
-                                f'hand-off; no new hand-off until the next level change')
+            self._switch('odf', f'error rose {self.err_ema - self.err_best:+.2f} dB above its best '
+                                f'({self.err_best:.2f} dB) since the hand-off; no new hand-off until '
+                                f'the next level change')
+        if self.mode == 'broyden' and self.err_ema is not None:
+            self.err_best = self.err_ema if self.err_best is None else min(self.err_best, self.err_ema)
 
         args = (transfer_function, multiple_coherence, frames, total_frames, last_response_cpsd,
                 last_output_cpsd)
