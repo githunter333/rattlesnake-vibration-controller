@@ -42,6 +42,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
   "coverage-badge",
+  "cvxpy",  # control laws run by the tests (optimal_diagonal_control and others)
   "flake8",
   "isort",
   "jupyter-book>=2.0.0",
