@@ -25,6 +25,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 from .utilities import QueueContainer,GlobalCommands,DataAcquisitionParameters,flush_queue
 from .abstract_message_process import AbstractMessageProcess
 from .abstract_environment import AbstractMetadata
+import time
 import numpy as np
 import netCDF4 as nc
 from typing import Dict
@@ -58,7 +59,14 @@ class StreamingProcess(AbstractMessageProcess):
         self.stream_variable = 'time_data'
         self.stream_dimension = 'time_samples'
         self.stream_index = 0
-        
+        self.last_sync = 0.0
+
+    # Seconds between flushes of the stream file to disk. A control law
+    # that reads the stream while the test runs (control_laws/network_random)
+    # only sees what has been flushed; without this, HDF5 keeps the newest
+    # samples and the file's sizes in memory until the file is closed.
+    sync_interval = 0.5
+
     def initialize(self,data):
         """Creates a file with all metadata from the controller
         
@@ -140,6 +148,8 @@ class StreamingProcess(AbstractMessageProcess):
         for environment_name,metadata in environment_metadata.items():
             group_handle = self.netcdf_handle.createGroup(environment_name)
             metadata.store_to_netcdf(group_handle)
+        self.netcdf_handle.sync()
+        self.last_sync = time.monotonic()
 
     def write_data(self,data):
         """Writes data to an initialized netCDF file
@@ -156,6 +166,10 @@ class StreamingProcess(AbstractMessageProcess):
         test_data = data
         timesteps = slice(self.netcdf_handle.dimensions[self.stream_dimension].size,None,None)
         self.netcdf_handle.variables[self.stream_variable][:,timesteps] = test_data
+        now = time.monotonic()
+        if now - self.last_sync >= self.sync_interval:
+            self.netcdf_handle.sync()
+            self.last_sync = now
     
     def create_new_stream(self,data):
         if self.netcdf_handle is None:
@@ -165,7 +179,8 @@ class StreamingProcess(AbstractMessageProcess):
         self.stream_dimension = 'time_samples_{:}'.format(self.stream_index)
         self.netcdf_handle.createDimension(self.stream_dimension,None)
         self.netcdf_handle.createVariable(self.stream_variable,'f8',('response_channels',self.stream_dimension))
-    
+        self.netcdf_handle.sync()
+
     def finalize(self,data):
         """Closes the netCDF file when data writing is complete
 
