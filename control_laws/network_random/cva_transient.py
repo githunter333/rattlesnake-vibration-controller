@@ -564,11 +564,12 @@ class ScheduledModalModel:
 
     def solve_drive(self, r, u0=None, outer: int = 3, inner: int = 30,
                     reg: float = 1e-4, drive_mask=None, weights=None,
-                    wblk=None, verbose: bool = True):
+                    wblk=None, precondition: bool = True, verbose: bool = True):
         """Drive u (n_in, N) whose model response best fits r (n_out, N):
         min ||W (r - y(u))||^2 + reg' ||u||^2 by CGLS, the network's block
         frequencies held; they are re-run on the new drive `outer` times.
-        reg' = reg x mean squared FRF gain per drive at the strongest line.
+        The drive is preconditioned line by line by 1 / the rms FRF gain,
+        and reg applies relative to that (reg x n_out).
         drive_mask (N,) limits where the drive may be non-zero. With wblk
         (n_blk, modes) the block frequencies are held there instead (one
         pass): the model is then the time-varying linear plant identified
@@ -577,7 +578,17 @@ class ScheduledModalModel:
         t0 = time.time()
         w = np.ones(self.n_out) if weights is None else np.asarray(weights, float)
         dm = np.ones(self.N) if drive_mask is None else np.asarray(drive_mask, float)
-        lam = reg * np.max(np.sum(np.abs(self.H0[self.band]) ** 2, axis=(1, 2))) / self.n_in
+        # right preconditioner: each line scaled by 1 / its rms FRF gain, so
+        # lines where the plant is weak (below the first mode) converge as
+        # fast as the resonances, and the regularisation is relative per
+        # line, as in frf_drive
+        g2 = np.mean(np.abs(self.H0) ** 2, axis=(1, 2))
+        pc = np.zeros(len(self.f))
+        pc[self.band] = 1 / np.sqrt(np.maximum(g2[self.band], 1e-300))
+        if not precondition:          # plain CGLS, regularised on the peak gain
+            pc[self.band] = 1 / np.sqrt(g2[self.band].max())
+        Pm = lambda x: np.fft.irfft(np.fft.rfft(x, axis=1) * pc[None], self.N, axis=1)
+        lam = reg * self.n_out
         u = np.zeros((self.n_in, self.N)) if u0 is None else np.array(u0, float)
         hist = []
         for it in range(1 if wblk is not None else outer):
@@ -587,9 +598,11 @@ class ScheduledModalModel:
             else:
                 S = 1 - wblk / self.w[None]
                 fwd0, adj0 = self.operator(wblk)
-            fwd = lambda x: w[:, None] * fwd0(x * dm[None])
-            adj = lambda e: adj0(w[:, None] * e) * dm[None]
-            x = u.copy()
+            fwd = lambda x: w[:, None] * fwd0(Pm(x) * dm[None])
+            adj = lambda e: Pm(adj0(w[:, None] * e) * dm[None])
+            # start: v with P v = u (u is in band)
+            U = np.fft.rfft(u, axis=1)
+            x = np.fft.irfft(np.where(pc > 0, U / np.where(pc > 0, pc, 1), 0), self.N, axis=1)
             rr = w[:, None] * r - fwd(x)
             sres = adj(rr) - lam * x
             p = sres.copy()
@@ -603,7 +616,7 @@ class ScheduledModalModel:
                 gn = np.sum(sres ** 2)
                 p = sres + gn / gam * p
                 gam = gn
-            u = x * dm[None]
+            u = Pm(x) * dm[None]
             hist.append(nrms(fwd0(u), r))
             if verbose:
                 print(f'  offline pass {it + 1}: model error {hist[-1]:.4f}, '

@@ -136,3 +136,89 @@ class TransientPlate:
         if return_states:
             return y, hist, Q
         return y, hist
+
+
+class CubicModalPlate(TransientPlate):
+    """The plate with a smooth, instantaneous nonlinearity on chosen modes
+    (the form of examples/sixdrive12resp/code/build_nonlinear_frf_system.py,
+    bounded so it cannot escape), integrated sample by sample:
+
+        q'' + 2 z w q' + w^2 q (1 - fraction r^2 / (1 + r^2)) + c2 q' |q'| = f,
+        r = q / q_t
+
+    a bounded cubic softening (w^2 q - (w^2 fraction / q_t^2) q^3 at small
+    q, stiffness never below (1 - fraction) w^2) and quadratic damping. It
+    makes harmonics and amplitude-dependent frequency and decay, with no
+    jumps. q_t and c2 are set per mode by calibrate(): at the mode's peak
+    displacement in a calibration run, the stiffness drop is `fraction`/2
+    and the added damping ratio (describing function, 4 c2 A / (3 pi)) is
+    zeta_add.
+
+        plant = CubicModalPlate.from_npz(path, controls=idx, fs=16384)
+        plant.calibrate(u_0dB, modes=in_band)
+        y, _ = plant.run(u)
+    """
+
+    def __init__(self, *a, fraction: float = 0.16, zeta_add: float = 0.01,
+                 oversample: int = 2, **kw):
+        kw.pop('steps', None)
+        super().__init__(*a, **kw)
+        self.soft = None
+        self.fraction = float(fraction)
+        self.zeta_add = float(zeta_add)
+        self.oversample = int(oversample)
+        nm = len(self.q)
+        self.qt = np.full(nm, np.inf)
+        self.c2 = np.zeros(nm)
+        # acceleration output per unit modal force (C_q = -w^2 x shape)
+        self.phi_acc = self.C[:, self.q] / (-self.w0 ** 2)
+
+    def calibrate(self, u, modes):
+        """Set q_t and c2 of `modes` (indices) from their peak displacement
+        under u, run linear."""
+        _, _, Q = TransientPlate.run(self, u, return_states=True)
+        A = np.max(np.abs(Q), axis=1)
+        self.qt = np.full(len(self.q), np.inf)
+        self.c2 = np.zeros(len(self.q))
+        # r^2 / (1 + r^2) = 1/2 at the peak: q_t = A
+        self.qt[modes] = A[modes]
+        self.c2[modes] = 3 * np.pi * self.zeta_add / (4 * A[modes])
+        return A
+
+    def run(self, u, return_states: bool = False):
+        u = np.atleast_2d(np.asarray(u, float))
+        N = u.shape[1]
+        os_ = self.oversample
+        T = 1.0 / (self.fs * os_)
+        z, w = self.zeta, self.w0
+        wd = w * np.sqrt(1 - z ** 2)
+        e = np.exp(-z * w * T)
+        c, s = np.cos(wd * T), np.sin(wd * T)
+        a11, a12 = e * (c + z * w / wd * s), e * s / wd
+        a21, a22 = -e * w ** 2 / wd * s, e * (c - z * w / wd * s)
+        g1, g2 = (1 - a11) / w ** 2, a12
+        F = self.B[self.v] @ u
+        nm = len(self.q)
+        q = np.zeros(nm)
+        v = np.zeros(nm)
+        Q = np.empty((nm, N))
+        V = np.empty((nm, N))
+        FN = np.empty((nm, N))
+        k = w ** 2 * self.fraction
+        inv_qt2 = 1 / self.qt ** 2
+        c2 = self.c2
+        for n in range(N):
+            fn = F[:, n]
+            Q[:, n] = q
+            V[:, n] = v
+            for _ in range(os_):
+                r2 = q * q * inv_qt2
+                fnl = k * q * r2 / (1 + r2) - c2 * v * np.abs(v)
+                ft = fn + fnl
+                q, v = a11 * q + a12 * v + g1 * ft, a21 * q + a22 * v + g2 * ft
+            r2 = Q[:, n] ** 2 * inv_qt2
+            FN[:, n] = k * Q[:, n] * r2 / (1 + r2) - c2 * V[:, n] * np.abs(V[:, n])
+        y = self.C[:, self.q] @ Q + self.C[:, self.v] @ V + self.D @ u + self.phi_acc @ FN
+        if return_states:
+            return y, None, Q
+        return y, None

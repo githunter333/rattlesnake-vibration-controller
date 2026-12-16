@@ -36,7 +36,7 @@ from pathlib import Path
 import numpy as np
 
 from cva_transient import ScheduledModalModel, frf_drive, h1_frf, nrms, srs, twr_update
-from transient_plate import TransientPlate
+from transient_plate import CubicModalPlate, TransientPlate
 
 
 def band_noise(shape, f, band, seed):
@@ -78,16 +78,25 @@ def peak_db(y, r):
 def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24, fs=16384.0,
         N=16384, steps=4, block=128, shots=8, gain=0.1, train_levels=(-12, -9, -6, -3, 0),
         sysid_s=40.0, sysid_rms=0.1, ref_rise=0.004, ref_start=0.15, cache=None,
-        hidden=8, net_gain=0.25, log=print):
+        hidden=8, net_gain=0.25, kind='jump', fraction=0.08, zeta_add=0.005, precondition=True,
+        log=print):
     f = np.fft.rfftfreq(N, 1 / fs)
     band = (f >= 20) & (f <= 4000)
     idx = np.arange(0, 48, 48 // n_ctrl)[:n_ctrl]
-    P = TransientPlate.from_npz(Path(models) / f'{plant}.npz', idx, fs=fs,
-                                block=block, steps=steps)
+    u_ref = burst(N, fs, band, 100, 0.0, rise=ref_rise, start=ref_start)
+    if kind == 'cubic':
+        P = CubicModalPlate.from_npz(Path(models) / f'{plant}.npz', idx, fs=fs,
+                                     fraction=fraction, zeta_add=zeta_add)
+        inb = np.where((P.w0 / 2 / np.pi > 20) & (P.w0 / 2 / np.pi < 4000))[0]
+        P.calibrate(u_ref, inb)          # 0 dB: the reference drive
+    else:
+        P = TransientPlate.from_npz(Path(models) / f'{plant}.npz', idx, fs=fs,
+                                    block=block, steps=steps)
     out = dict(shots={}, times={})
 
     # 1. identification: low-level random, H1 on 1 Hz lines
-    cpath = None if cache is None else Path(cache) / f'H0_{plant}_{n_ctrl}.npy'
+    tag = f'cubic{fraction}_{zeta_add}' if kind == 'cubic' else 'jump'
+    cpath = None if cache is None else Path(cache) / f'H0_{plant}_{n_ctrl}_{tag}.npy'
     if cpath is not None and cpath.exists():
         H0 = np.load(cpath)
         log(f'identification FRF from {cpath}')
@@ -99,18 +108,22 @@ def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24, fs=16384.0,
         y_id, h = P.run(u_id)
         H0 = h1_frf(u_id, y_id, fs, N)
         log(f'identification: {sysid_s:.0f} s random at {sysid_rms} lbf rms, largest shift '
-            f'{100 * np.max(1 - h.min(0) / h[0]):.1f} %, H1 in {time.time() - t0:.1f} s')
+            f'{(100 * np.max(1 - h.min(0) / h[0])) if h is not None else 0:.1f} %, H1 in {time.time() - t0:.1f} s')
         if cpath is not None:
             cpath.parent.mkdir(parents=True, exist_ok=True)
             np.save(cpath, H0)
 
     # 2. reference: the plate's own response to an unseen shock-like drive
-    u_ref = burst(N, fs, band, 100, 0.0, rise=ref_rise, start=ref_start)
     r, h_ref = P.run(u_ref)
-    tm = P.soft['idx'][(P.w0[P.soft['idx']] / 2 / np.pi > 20) & (P.w0[P.soft['idx']] / 2 / np.pi < 4000)]
-    shift_ref = 100 * (1 - h_ref.min(0) / h_ref[0])[tm]
-    log(f'reference: peak {np.abs(r).max():.0f} g, in-band mode shifts during it (%): '
-        + ' '.join(f'{x:.0f}' for x in shift_ref))
+    if kind == 'cubic':
+        shift_ref = np.array([])
+        log(f'reference: peak {np.abs(r).max():.0f} g; cubic plate, fraction {fraction}, '
+            f'added damping {zeta_add} at each mode\'s reference peak')
+    else:
+        tm = P.soft['idx'][(P.w0[P.soft['idx']] / 2 / np.pi > 20) & (P.w0[P.soft['idx']] / 2 / np.pi < 4000)]
+        shift_ref = 100 * (1 - h_ref.min(0) / h_ref[0])[tm]
+        log(f'reference: peak {np.abs(r).max():.0f} g, in-band mode shifts during it (%): '
+            + ' '.join(f'{x:.0f}' for x in shift_ref))
     dm = drive_window(N, fs)
 
     fn = 100 * 2 ** (np.arange(0, 31) / 6)             # 1/6 octave, 100 .. 3200 Hz
@@ -155,7 +168,7 @@ def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24, fs=16384.0,
     pl = nrms(m.linear(u_ref), r)
     log(f'prediction of the reference from its own drive: FRF {pl:.3f}, network model {pv:.3f}')
     out['prediction'] = dict(frf=pl, network=pv)
-    u = m.solve_drive(r, drive_mask=dm, verbose=False)
+    u = m.solve_drive(r, drive_mask=dm, precondition=precondition, verbose=False)
     t_solve = m.solve_info['seconds']
     t_corr = []
     res = []
@@ -166,7 +179,8 @@ def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24, fs=16384.0,
         # the drive correction through that time-varying model
         t0 = time.time()
         wb = m.identify(u, y)
-        du = m.solve_drive(r - y, drive_mask=dm, wblk=wb, verbose=False)
+        du = m.solve_drive(r - y, drive_mask=dm, wblk=wb, precondition=precondition,
+                            verbose=False)
         u = u + net_gain * du
         t_corr.append(time.time() - t0)
     record('network', res)
@@ -175,16 +189,22 @@ def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24, fs=16384.0,
     out['times']['network_train'] = m.train_info['seconds']
     out['times']['network_setup'] = t_setup
     out['shift_ref'] = shift_ref
-    out['settings'] = dict(steps=steps, gain=gain, net_gain=net_gain, block=block)
+    out['settings'] = dict(steps=steps, gain=gain, net_gain=net_gain, block=block, kind=kind, precondition=precondition,
+                           fraction=fraction, zeta_add=zeta_add)
     return out
 
 
 def table(out):
     st = out['settings']
     n = len(out['shots']['twr']['err'])
-    lines = [f"plant: {'smooth softening' if not st['steps'] else str(st['steps']) + ' discrete frequency states per mode'}"
-             f", updated every {st['block']} samples; reference shifts the in-band modes "
-             + ' '.join(f'{x:.0f}' for x in out['shift_ref']) + ' %',
+    if st['kind'] == 'cubic':
+        head = (f"plant: modal bounded cubic softening (fraction {st['fraction']}) and quadratic "
+                f"damping (+{st['zeta_add']} at the reference peak) on the in-band modes")
+    else:
+        head = (f"plant: {'smooth softening' if not st['steps'] else str(st['steps']) + ' discrete frequency states per mode'}"
+                f", updated every {st['block']} samples; reference shifts the in-band modes "
+                + ' '.join(f'{x:.0f}' for x in out['shift_ref']) + ' %')
+    lines = [head,
              f"prediction of the reference from its own drive (waveform error): FRF "
              f"{out['prediction']['frf']:.3f}, network model {out['prediction']['network']:.3f}",
              '',
@@ -209,7 +229,8 @@ def table(out):
     lines.append(f"compute: FRF/TWR {t['twr']:.2f} s per shot; network: mode fit once "
                  f"{t['network_setup']:.0f} s, training {t['network_train']:.1f} s, offline "
                  f"solve {t['network_solve']:.1f} s, correction per shot {t['network_correct']:.1f} s")
-    lines.append(f"TWR gain {st['gain']}, network correction gain {st['net_gain']}")
+    lines.append(f"TWR gain {st['gain']}, network correction gain {st['net_gain']}, "
+                 f"per-line preconditioning {'on' if st['precondition'] else 'off'}")
     return '\n'.join(lines)
 
 
@@ -223,12 +244,20 @@ def main():
     ap.add_argument('--steps', type=int, default=4,
                     help='discrete frequency states per mode (0: smooth softening)')
     ap.add_argument('--gain', type=float, default=0.1, help='TWR gain')
+    ap.add_argument('--kind', default='jump', choices=['jump', 'cubic'],
+                    help='jump: level-driven frequency states; cubic: modal cubic softening + quadratic damping')
+    ap.add_argument('--no-precondition', action='store_true',
+                    help='network solve without per-line scaling')
+    ap.add_argument('--fraction', type=float, default=0.08, help='cubic: stiffness loss asymptote')
+    ap.add_argument('--zeta-add', type=float, default=0.005, help='cubic: added damping at the reference peak')
     ap.add_argument('--net-gain', type=float, default=0.25, help='network correction gain')
     ap.add_argument('--cache', default=None, help='folder to keep the identification FRF')
     ap.add_argument('--out', default=None, help='write the tables here')
     a = ap.parse_args()
     out = run(a.models, a.plant, a.controls, shots=a.shots, steps=a.steps, gain=a.gain,
-              net_gain=a.net_gain, cache=a.cache)
+              net_gain=a.net_gain, cache=a.cache, kind=a.kind,
+              fraction=a.fraction, zeta_add=a.zeta_add,
+              precondition=not a.no_precondition)
     txt = table(out)
     print(txt)
     if a.out:
