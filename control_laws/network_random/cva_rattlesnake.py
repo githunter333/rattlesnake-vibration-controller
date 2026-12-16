@@ -91,7 +91,9 @@ parameters" box), one per line, key = value:
                     at once) or scipy (cva_ramp.asd_drive, line by line;
                     practical only for small systems)
     cond            fast solver: drive directions weaker than cond x the
-                    strongest are not used (default 1e-3)
+                    strongest are not used (default 1e-4)
+    drive_weight    fast solver: penalty on drive power (default 1e-3;
+                    0 fits the ASDs regardless of drive)
     frf_iters       fast solver: most iterations per solve (default 100)
     blocking        1 to do the work inside control() (tests; default 0)
     log             a file the law writes its log to (default: print only)
@@ -115,7 +117,7 @@ DEFAULTS = dict(stream='', sysid_stream='', control_rows='', drive_rows='', mode
                 epochs='60', mode='network', blocking='0', log='',
                 frames='64', lr='0.02', lr_corr='0.01', seg='256',
                 settle='192', update_epochs='30', frf_solver='fast',
-                cond='1e-3', frf_iters='100')
+                cond='1e-4', drive_weight='1e-3', frf_iters='100')
 
 
 def parse_parameters(text: str) -> dict:
@@ -559,6 +561,7 @@ class HybridRandomControl:
         from cva_fastsolve import asd_drive_fast
         return asd_drive_fast(self.frf, goal, weights=self.w, start=start,
                               cond=float(self.p['cond']),
+                              drive_weight=float(self.p['drive_weight']),
                               iters=int(self.p['frf_iters']))
 
     # -- log -----------------------------------------------------------------

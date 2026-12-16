@@ -80,7 +80,7 @@ def _cost_parts(H, L, la, wm, floor):
     return A, sc, r
 
 
-def drive_basis(Hf, cond: float = 1e-3):
+def drive_basis(Hf, cond: float = 1e-4):
     """Per line, the drive directions the solve may use and the scaling
     that makes the solve well conditioned. With H = U Sigma V^H, keep the
     right singular vectors whose singular value is at least cond x the
@@ -105,7 +105,7 @@ def drive_basis(Hf, cond: float = 1e-3):
 
 def asd_drive_fast(Hf, asd, weights=None, iters: int = 100,
                    floor: float = 1e-12, start=None, tol: float = 1e-6,
-                   cond: float = 1e-3, drive_weight: float = 0.0,
+                   cond: float = 1e-4, drive_weight: float = 0.0,
                    chunk: int = 4096, history: bool = False):
     """The drive CPSD whose response ASDs best fit the target ASDs, cross
     terms free: per line minimise sum_k w_k^2 (log10 Syy_kk - log10 asd_k)^2
@@ -120,9 +120,10 @@ def asd_drive_fast(Hf, asd, weights=None, iters: int = 100,
     asd   : (n_f, n_out) target ASDs (zero where there is no target; a line
             with no target gets a zero drive)
     weights : (n_out,) control priorities (default all 1)
-    start : (n_f, n_in, n_in) starting Suu, e.g. the drive applied last
-            (default: the pseudo-inverse of the ASDs as an uncorrelated
-            CPSD, as cva_ramp.asd_drive)
+    start : (n_f, n_in, n_in) starting Suu, e.g. the drive applied last;
+            on lines where the pseudo-inverse of the ASDs (as an
+            uncorrelated CPSD, cva_ramp.asd_drive's start) fits better, that
+            is used instead (and it is the default)
     iters : the most iterations (about 0.1 s each for 4000 lines at
             12 x 24 on a laptop); a line stops early once its cost stops
             falling (relative change below tol five times running)
@@ -141,10 +142,21 @@ def asd_drive_fast(Hf, asd, weights=None, iters: int = 100,
     asd = np.asarray(asd, float)
     n_f, n_out, n_in = Hf.shape
     w = np.ones(n_out) if weights is None else np.asarray(weights, float)
+    Syy = np.zeros((n_f, n_out, n_out), complex)
+    Syy[:, range(n_out), range(n_out)] = asd
+    cold = cpsd_drive_fast(Hf, Syy, weights=weights)
     if start is None:
-        Syy = np.zeros((n_f, n_out, n_out), complex)
-        Syy[:, range(n_out), range(n_out)] = asd
-        start = cpsd_drive_fast(Hf, Syy, weights=weights)
+        start = cold
+    else:
+        # a start from another FRF or target can be far worse than the
+        # pseudo-inverse: keep, line by line, whichever fits better
+        start = np.asarray(start)
+        def fit(S):
+            y = np.einsum('foi,fij,foj->fo', Hf, S, Hf.conj()).real
+            on = asd > 0
+            e = np.where(on, np.log10(np.maximum(y, floor) / np.where(on, asd, 1)), 0)
+            return np.sum((w * e) ** 2, axis=1)
+        start = np.where((fit(cold) < fit(start))[:, None, None], cold, start)
     Suu = np.zeros((n_f, n_in, n_in), complex)
     live = np.flatnonzero(np.any(asd > 0, axis=1)
                           & np.any(np.abs(Hf) > 0, axis=(1, 2)))
