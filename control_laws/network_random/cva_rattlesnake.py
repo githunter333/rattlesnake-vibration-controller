@@ -43,7 +43,8 @@ Warning and fallback: at every new level the network's free run on the
 new record is scored before it learns from it (the error trend per 3 dB
 is the warning that worked in the ramp study). If the network cannot fit
 the level's data after the update either, the law falls back to the FRF
-law: the linear ASD fit (cva_ramp.asd_drive) with the same mismatch
+law: the linear ASD fit (cva_fastsolve.asd_drive_fast; frf_solver = scipy
+for cva_ramp.asd_drive) with the same mismatch
 correction, the FRF's prediction in place of the network's. mode = frf
 runs that FRF law throughout, for comparison.
 
@@ -86,6 +87,12 @@ parameters" box), one per line, key = value:
     lags, hidden, epochs   network size and training, when trained here
                     (8, 64, 60)
     mode            network (default) or frf
+    frf_solver      fast (default: cva_fastsolve.asd_drive_fast, all lines
+                    at once) or scipy (cva_ramp.asd_drive, line by line;
+                    practical only for small systems)
+    cond            fast solver: drive directions weaker than cond x the
+                    strongest are not used (default 1e-3)
+    frf_iters       fast solver: most iterations per solve (default 100)
     blocking        1 to do the work inside control() (tests; default 0)
     log             a file the law writes its log to (default: print only)
 """
@@ -107,7 +114,8 @@ DEFAULTS = dict(stream='', sysid_stream='', control_rows='', drive_rows='', mode
                 weights='', max_model_error='0.5', lags='8', hidden='64',
                 epochs='60', mode='network', blocking='0', log='',
                 frames='64', lr='0.02', lr_corr='0.01', seg='256',
-                settle='192', update_epochs='30')
+                settle='192', update_epochs='30', frf_solver='fast',
+                cond='1e-3', frf_iters='100')
 
 
 def parse_parameters(text: str) -> dict:
@@ -492,9 +500,7 @@ class HybridRandomControl:
         if net:
             out = self._solve_net(goal, Suu_phys, new_level, lv2)
         else:
-            from cva_ramp import asd_drive
-            out = asd_drive(self.frf, goal, weights=self.w,
-                            start=Suu_phys) / lv2
+            out = self._asd_drive(goal, start=Suu_phys) / lv2
         out[~self.band] = 0
         H['drive_rms_0db'] = np.sqrt(np.real(np.einsum('fii->i', out))
                                      * self.df)
@@ -539,12 +545,21 @@ class HybridRandomControl:
     def _frf_solution(self):
         """The FRF law's drive at 0 dB: the linear best fit of the ASDs,
         cross terms free (cva_ramp.asd_drive)."""
-        from cva_ramp import asd_drive
         if self.frf is None:
             raise ValueError('no FRF yet: run system identification first')
-        out = asd_drive(self.frf, self.asd, weights=self.w)
+        out = self._asd_drive(self.asd)
         out[~self.band] = 0
         return out
+
+    def _asd_drive(self, goal, start=None):
+        """The linear ASD fit through the FRF, by the solver chosen."""
+        if self.p['frf_solver'].lower() == 'scipy':
+            from cva_ramp import asd_drive
+            return asd_drive(self.frf, goal, weights=self.w, start=start)
+        from cva_fastsolve import asd_drive_fast
+        return asd_drive_fast(self.frf, goal, weights=self.w, start=start,
+                              cond=float(self.p['cond']),
+                              iters=int(self.p['frf_iters']))
 
     # -- log -----------------------------------------------------------------
     def log(self, msg):
