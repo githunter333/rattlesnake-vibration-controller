@@ -12,7 +12,12 @@ They differ only in the FRF they solve on:
     updated   the FRF measured at the level just run (Rattlesnake's
               "update transfer function during control"); at a level step
               it is the previous level's
-    warp      option 3: before each step, the FRF predicted for the new
+    modal     option 3, mode by mode (cva_modalfrf): before each step,
+              each mode's frequency at the new level is predicted by
+              ShiftNet from its modal power under the last drive scaled to
+              the new level, and the last measured FRF is moved by the
+              predicted change of each mode; then the FRF measured at the level
+    warp      option 3, band by band: before each step, the FRF predicted for the new
               level by cva_frfwarp.LevelFrf from the levels run so far;
               then the FRF measured at the level, as `updated`
 
@@ -34,6 +39,7 @@ import numpy as np
 
 from cva_fastsolve import asd_drive_fast
 from cva_frfwarp import LevelFrf
+from cva_modalfrf import ModalFrf, ShiftNet
 from spectral_plate import SpectralPlate
 
 LBF, G = 4.4482216152605, 9.80665
@@ -55,7 +61,7 @@ def spec_asd(models, f, idx):
 def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24,
         laws=('fixed', 'updated', 'warp'), steps=4, gain=0.7,
         drive_weight=1e-3, cond=1e-4, iters=40, averages=64, sysid_db=-40.0,
-        levels=(-12, -9, -6, -3, 0), seed=0):
+        levels=(-12, -9, -6, -3, 0), seed=0, inner=0):
     f = np.arange(20, 4001.0)
     idx = np.arange(0, 48, 48 // n_ctrl)[:n_ctrl]
     P = SpectralPlate.from_npz(Path(models) / f'{plant}.npz', idx, f)
@@ -75,12 +81,29 @@ def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24,
         logm = np.zeros_like(asd)
         H_model = H_id
         lf = LevelFrf(H_id, f, asd_id) if law == 'warp' else None
+        if law == 'modal':
+            mf = ModalFrf(H_id, f)
+            net = ShiftNet(len(mf.w))
+            w_prev = mf.w
         rows = []
+        lv_prev = None
         for lv in levels:
             lv2 = 10 ** (lv / 10)
             goal_base = asd * lv2
             if law == 'warp' and lf.net is not None:
                 H_model = lf.predict(goal_base)
+            if law == 'modal' and net.P is not None:
+                # the drive expected at the new level: the last one, scaled
+                S_next = S * 10 ** ((lv - lv_prev) / 10)
+                for _ in range(1 + inner):
+                    w_pred = mf.w * net.ratio(mf.modal_power(S_next, w_prev))
+                    H_model = mf.frf(w_pred, base=H_true, w_base=w_prev)
+                    if _ < inner:
+                        # the shifts depend on the drive: solve, and predict
+                        # again from the drive the solve gives
+                        S_next = asd_drive_fast(H_model, goal_base, start=S_next,
+                                                iters=iters, drive_weight=drive_weight,
+                                                cond=cond)
             logm[:] = 0.0          # new level, new mismatch (as the law)
             for k in range(steps):
                 goal = goal_base * 10 ** logm
@@ -99,10 +122,14 @@ def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24,
                                  worst_ctrl_db=float(np.sqrt((e ** 2).mean(0)).max()),
                                  over3=float(np.mean(e > 3)), t_solve=t_solve,
                                  drive_rms=float(np.sqrt(np.einsum('fii->', S).real * df))))
-                if law in ('updated', 'warp'):
+                if law in ('updated', 'warp', 'modal'):
                     H_model = H_true            # the FRF measured at this level
             if law == 'warp':
                 lf.add(H_true, meas)
+            if law == 'modal':
+                w_prev = mf.fit_shifts(H_true, w_start=w_prev)
+                net.add(mf.modal_power(S, w_prev), w_prev / mf.w)
+            lv_prev = lv
         out[law] = rows
     return out
 
@@ -126,7 +153,9 @@ if __name__ == '__main__':
     ap.add_argument('--steps', type=int, default=4)
     ap.add_argument('--controls', type=int, default=24)
     ap.add_argument('--drive_weight', type=float, default=1e-3)
+    ap.add_argument('--inner', type=int, default=0,
+                    help='modal law: predict-solve passes at a level step')
     a = ap.parse_args()
     res = run(a.models, a.plant, a.controls, a.laws.split(','), a.steps,
-              drive_weight=a.drive_weight)
+              drive_weight=a.drive_weight, inner=a.inner)
     print(table(res))
