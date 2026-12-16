@@ -61,7 +61,8 @@ def spec_asd(models, f, idx):
 def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24,
         laws=('fixed', 'updated', 'warp'), steps=4, gain=0.7,
         drive_weight=1e-3, cond=1e-4, iters=40, averages=64, sysid_db=-40.0,
-        levels=(-12, -9, -6, -3, 0), seed=0, inner=0):
+        levels=(-12, -9, -6, -3, 0), seed=0, inner=0, reads=0,
+        hold=0.0, settle=0):
     f = np.arange(20, 4001.0)
     idx = np.arange(0, 48, 48 // n_ctrl)[:n_ctrl]
     P = SpectralPlate.from_npz(Path(models) / f'{plant}.npz', idx, f)
@@ -87,6 +88,8 @@ def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24,
             w_prev = mf.w
         rows = []
         lv_prev = None
+        P.reset_reads()
+        held = False
         for lv in levels:
             lv2 = 10 ** (lv / 10)
             goal_base = asd * lv2
@@ -108,25 +111,41 @@ def run(models, plant='rc_plate_softening8_state_space', n_ctrl=24,
             for k in range(steps):
                 goal = goal_base * 10 ** logm
                 t0 = time.time()
-                S = asd_drive_fast(H_model, goal, start=S, iters=iters,
-                                   drive_weight=drive_weight, cond=cond)
+                if not held:
+                    S = asd_drive_fast(H_model, goal, start=S, iters=iters,
+                                       drive_weight=drive_weight, cond=cond)
                 t_solve = time.time() - t0
-                Y, H_true, w = P.respond(S, averages=averages, seed=rng_seed)
+                if reads:
+                    if settle and not held:
+                        P.run_reads(S, settle)          # frames thrown away
+                    Y, H_true, _, (Ya, Yb) = P.run_reads(S, reads, averages=averages,
+                                                         seed=rng_seed)
+                    da = np.einsum('fii->fi', Ya).real
+                    db = np.einsum('fii->fi', Yb).real
+                    moving = float(np.sqrt(np.mean((10 * np.log10(db / da)) ** 2)))
+                else:
+                    Y, H_true, w = P.respond(S, averages=averages, seed=rng_seed)
+                    moving = 0.0
                 rng_seed += 1
                 meas = np.einsum('fii->fi', Y).real
+                held = hold > 0 and moving > hold
                 e = 10 * np.log10(meas / goal_base)
                 pred = np.einsum('foi,fij,foj->fo', H_model, S, H_model.conj()).real
                 lm = np.clip(np.log10(pred / meas), -1, 1)
-                logm = (1 - gain) * logm + gain * lm
-                rows.append(dict(level=lv, step=k, rms_db=float(np.sqrt((e ** 2).mean())),
+                if not held:
+                    logm = (1 - gain) * logm + gain * lm
+                rows.append(dict(level=lv, step=k, held=held, moving=moving,
+                                 rms_db=float(np.sqrt((e ** 2).mean())),
                                  worst_ctrl_db=float(np.sqrt((e ** 2).mean(0)).max()),
                                  over3=float(np.mean(e > 3)), t_solve=t_solve,
                                  drive_rms=float(np.sqrt(np.einsum('fii->', S).real * df))))
-                if law in ('updated', 'warp', 'modal'):
+                if law in ('updated', 'warp', 'modal') and not held:
                     H_model = H_true            # the FRF measured at this level
+                    H_set = H_true
             if law == 'warp':
-                lf.add(H_true, meas)
+                lf.add(H_set, meas)
             if law == 'modal':
+                H_true = H_set                  # the last settled window's FRF
                 w_prev = mf.fit_shifts(H_true, w_start=w_prev)
                 net.add(mf.modal_power(S, w_prev), w_prev / mf.w)
             lv_prev = lv
@@ -138,10 +157,11 @@ def table(out):
     lines = []
     for law, rows in out.items():
         lines.append(f'== {law}')
-        lines.append('level  step  ASD err dB rms  worst ctrl  lines >+3 dB  solve s  drive rms')
+        lines.append('level  step  ASD err dB rms  worst ctrl  lines >+3 dB  solve s  drive rms  moving dB  held')
         for r in rows:
             lines.append(f"{r['level']:+5d}  {r['step']:4d}  {r['rms_db']:14.2f}  {r['worst_ctrl_db']:10.2f}"
-                         f"  {100 * r['over3']:11.1f}%  {r['t_solve']:7.1f}  {r['drive_rms']:9.1f}")
+                         f"  {100 * r['over3']:11.1f}%  {r['t_solve']:7.1f}  {r['drive_rms']:9.1f}"
+                         f"  {r.get('moving', 0):9.2f}  {'yes' if r.get('held') else ''}")
     return '\n'.join(lines)
 
 
@@ -155,7 +175,15 @@ if __name__ == '__main__':
     ap.add_argument('--drive_weight', type=float, default=1e-3)
     ap.add_argument('--inner', type=int, default=0,
                     help='modal law: predict-solve passes at a level step')
+    ap.add_argument('--reads', type=int, default=0,
+                    help='0.5 s hardware reads per control step (0: settled plant)')
+    ap.add_argument('--settle', type=int, default=0,
+                    help='reads thrown away after each new drive, before the averaged ones')
+    ap.add_argument('--hold', type=float, default=0.0,
+                    help='skip updates when the two halves of a step differ by more '
+                         'than this (dB rms); 0: never')
     a = ap.parse_args()
     res = run(a.models, a.plant, a.controls, a.laws.split(','), a.steps,
-              drive_weight=a.drive_weight, inner=a.inner)
+              drive_weight=a.drive_weight, inner=a.inner,
+              reads=a.reads, hold=a.hold, settle=a.settle)
     print(table(res))

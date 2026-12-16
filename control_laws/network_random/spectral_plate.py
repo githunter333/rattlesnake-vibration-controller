@@ -41,6 +41,7 @@ class SpectralPlate:
         self.soft = soft
         self.noise_rms = noise_rms
         self.w = None if soft is None else soft['omega0'].copy()
+        self.ms = None                    # running modal mean squares (reads)
 
     @classmethod
     def from_npz(cls, path, controls, f, drive_rows: int = 12):
@@ -124,3 +125,53 @@ class SpectralPlate:
             g = rng.chisquare(2 * averages, size=Syy.shape[:2]) / (2 * averages)
             Syy = Syy * np.sqrt(g[:, :, None] * g[:, None, :])
         return Syy, H, self.w
+
+    # -- read by read, as the hardware --------------------------------------
+    def _modal_ms(self, Suu, w):
+        s = self.soft
+        X = self.states(w)[:, s['q']]
+        return np.einsum('fqi,fij,fqj->q', X, Suu, X.conj()).real * self.df
+
+    def reset_reads(self):
+        """Back to the unsoftened plant (the hardware's start)."""
+        if self.soft is not None:
+            self.w = self.soft['omega0'].copy()
+        self.ms = None
+
+    def run_reads(self, Suu, n_reads: int, smoothing: float = 0.25,
+                  averages: int = 0, seed=None):
+        """Drive the plant with Suu for n_reads reads, softening as
+        Rattlesnake's state-space hardware does after each read: the
+        running modal mean square moves by `smoothing` towards the read's
+        own, and the mode frequencies jump to the value it sets. Within a
+        read the response is taken as steady at that read's frequencies
+        (the modes ring down in tens of ms; a read is 0.5 s).
+
+        Returns (Syy averaged over the reads, FRF averaged over the reads,
+        per-read mode frequencies (n_reads, n_soft) or None, Syy of the
+        first and second half of the reads, for a settling check)."""
+        n_out = self.C.shape[0]
+        Ys, Hs, ws = [], [], []
+        for _ in range(n_reads):
+            w = self.w if self.soft is not None else None
+            H = self.frf(w)
+            Y = np.einsum('foi,fij,fpj->fop', H, Suu, H.conj())
+            Ys.append(Y)
+            Hs.append(H)
+            if self.soft is not None:
+                ws.append(w.copy())
+                block = self._modal_ms(Suu, w)
+                self.ms = block if self.ms is None else self.ms + smoothing * (block - self.ms)
+                r2 = self.ms / self.soft['ref'] ** 2
+                self.w = self.soft['omega0'] * (1 - self.soft['fraction'] * r2 / (1 + r2))
+        h = n_reads // 2
+        Y = np.mean(Ys, 0)
+        halves = (np.mean(Ys[:h], 0), np.mean(Ys[h:], 0)) if h else (Y, Y)
+        if self.noise_rms:
+            band = self.f[-1] - self.f[0] + self.df
+            Y[:, range(n_out), range(n_out)] += self.noise_rms ** 2 / band
+        if averages:
+            rng = np.random.default_rng(seed)
+            g = rng.chisquare(2 * averages, size=Y.shape[:2]) / (2 * averages)
+            Y = Y * np.sqrt(g[:, :, None] * g[:, None, :])
+        return Y, np.mean(Hs, 0), (np.array(ws) if ws else None), halves
