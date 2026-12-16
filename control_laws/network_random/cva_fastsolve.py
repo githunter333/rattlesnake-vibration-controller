@@ -105,8 +105,8 @@ def drive_basis(Hf, cond: float = 1e-3):
 
 def asd_drive_fast(Hf, asd, weights=None, iters: int = 100,
                    floor: float = 1e-12, start=None, tol: float = 1e-6,
-                   cond: float = 1e-3, chunk: int = 4096,
-                   history: bool = False):
+                   cond: float = 1e-3, drive_weight: float = 0.0,
+                   chunk: int = 4096, history: bool = False):
     """The drive CPSD whose response ASDs best fit the target ASDs, cross
     terms free: per line minimise sum_k w_k^2 (log10 Syy_kk - log10 asd_k)^2
     over Suu = L L^H. The objective of cva_ramp.asd_drive, solved for all
@@ -128,6 +128,12 @@ def asd_drive_fast(Hf, asd, weights=None, iters: int = 100,
             falling (relative change below tol five times running)
     cond  : drive directions weaker than cond x the strongest are not used
             (drive_basis). Smaller: closer ASD fit, more drive.
+    drive_weight : rho, a penalty on drive power: each line's cost gets
+            rho x trace(Suu) / Sref, Sref = sum(asd) / ||H||_F^2 (the drive
+            power that would give the target if every drive coupled fully
+            to every control). The fit term is in (log10)^2 per control, so
+            rho = 0.01 trades 1 dB of ASD error on one control for one
+            Sref of drive. 0: no penalty.
     chunk : lines per batch (memory: about chunk x n_out^2 x 64 bytes)
     history : also return the total cost after each iteration
     Returns Suu (n_f, n_in, n_in) [, list of total costs]."""
@@ -147,7 +153,12 @@ def asd_drive_fast(Hf, asd, weights=None, iters: int = 100,
         idx = live[c0:c0 + chunk]
         P, Pinv, _ = drive_basis(Hf[idx], cond)
         K0 = Pinv @ start[idx] @ _cT(Pinv)
-        K, h = _solve_chunk(Hf[idx] @ P, asd[idx], w, K0, iters, floor, tol)
+        rho = None
+        if drive_weight > 0:
+            sref = asd[idx].sum(1) / np.sum(np.abs(Hf[idx]) ** 2, axis=(1, 2))
+            rho = drive_weight / sref
+        K, h = _solve_chunk(Hf[idx] @ P, asd[idx], w, K0, iters, floor, tol,
+                            P=P, rho=rho)
         PK = P @ K
         Suu[idx] = PK @ _cT(PK)
         if history:
@@ -159,54 +170,94 @@ def asd_drive_fast(Hf, asd, weights=None, iters: int = 100,
 _ALPHA = np.r_[0.0, np.logspace(-4, 0.5, 40)]
 
 
-def _solve_chunk(H, a, w, S0, iters, floor, tol):
+def _solve_chunk(H, a, w, S0, iters, floor, tol, P=None, rho=None):
     """LM in residual space with an exact line search: s(L + t dL) is
     quadratic in t, so the cost along the step is known for every t
     from three vectors per line, and the best t of a grid is taken.
-    Lines that have converged drop out of the batch."""
+    Lines that have converged drop out of the batch.
+
+    H is the FRF in the solve's basis (H P), L the drive factor in it.
+    rho (n,) > 0 adds the drive residual r_d = sqrt(rho) ||P L||_F (the
+    physical drive rms on the line, weighted), so the cost becomes
+    sum_k r_k^2 + rho trace(Suu)."""
     n, n_out, n_in = H.shape
     on = a > 0
     la = np.where(on, np.log10(np.where(on, a, 1.0)), 0.0)
     wm = np.where(on, w[None, :], 0.0)
+    pen = rho is not None and np.any(rho > 0)
+    if P is None:
+        P = np.broadcast_to(np.eye(n_in), (n, n_in, n_in))
+    PhP = _cT(P) @ P if pen else None
+    rho = np.zeros(n) if rho is None else np.asarray(rho, float)
     L = _sqrt_psd(S0, floor)
     dead = np.einsum('fij,fij->f', L, L.conj()).real <= 0
     if dead.any():
         L[dead] = np.eye(n_in) * np.sqrt(floor)
+
+    def drive2(Ls, PhPs):
+        return np.einsum('fij,fik,fkj->f', Ls.conj(), PhPs, Ls).real
+
     A, s, r = _cost_parts(H, L, la, wm, floor)
-    cost = np.sum(r ** 2, axis=1)
+    d2 = drive2(L, PhP) if pen else np.zeros(n)
+    cost = np.sum(r ** 2, axis=1) + rho * d2
     hist = [cost.sum()]
     lam = np.full(n, 1e-3)
     stall = np.zeros(n, int)
     act = np.flatnonzero(cost > 1e-14)
     HHh = H @ _cT(H)
-    eye = np.eye(n_out)
+    m = n_out + 1 if pen else n_out
+    eye = np.eye(m)
     t2 = _ALPHA[None, :, None]
     for _ in range(iters):
         if act.size == 0:
             break
         Ha, Aa, sa, ra, wa, laa = H[act], A[act], s[act], r[act], wm[act], la[act]
+        na = act.size
         c = wa / (sa * LN10)
+        JJ = np.zeros((na, m, m))
         M = 4 * np.real(np.conj(Aa @ _cT(Aa)) * HHh[act])
-        JJ = c[:, :, None] * c[:, None, :] * M
-        sc = np.maximum(np.einsum('fkk->f', JJ) / n_out, 1e-300)
-        Mlm = JJ + (lam[act] * sc)[:, None, None] * eye + (wa == 0)[:, :, None] * eye
-        v = np.linalg.solve(Mlm, -ra[..., None])[..., 0]
-        dL = 2 * _cT(Ha) @ ((c * v)[:, :, None] * Aa)
+        JJ[:, :n_out, :n_out] = c[:, :, None] * c[:, None, :] * M
+        rr = np.zeros((na, m))
+        rr[:, :n_out] = ra
+        unused = np.zeros((na, m), bool)
+        unused[:, :n_out] = wa == 0
+        if pen:
+            rh, PhPa, La = rho[act], PhP[act], L[act]
+            nd = np.sqrt(np.maximum(d2[act], 1e-300))
+            gd = (np.sqrt(rh) / nd)[:, None, None] * (PhPa @ La)
+            JJ[:, :n_out, -1] = JJ[:, -1, :n_out] = 2 * c * np.einsum(
+                'fki,fij,fkj->fk', Ha, gd, Aa.conj()).real
+            JJ[:, -1, -1] = np.einsum('fij,fij->f', gd, gd.conj()).real
+            rr[:, -1] = np.sqrt(rh) * nd
+            unused[:, -1] = rh <= 0
+        sc = np.maximum(np.einsum('fkk->f', JJ) / m, 1e-300)
+        Mlm = JJ + (lam[act] * sc)[:, None, None] * eye + unused[:, :, None] * eye
+        v = np.linalg.solve(Mlm, -rr[..., None])[..., 0]
+        dL = 2 * _cT(Ha) @ ((c * v[:, :n_out])[:, :, None] * Aa)
+        if pen:
+            dL = dL + v[:, -1, None, None] * gd
         B = Ha @ dL
         b = 2 * np.einsum('fkm,fkm->fk', Aa.conj(), B).real
         q = np.einsum('fkm,fkm->fk', B, B.conj()).real
         st = sa[:, None, :] + t2 * b[:, None, :] + t2 ** 2 * q[:, None, :]
         ct = np.sum((wa[:, None, :] * (np.log10(np.maximum(st, floor))
                                        - laa[:, None, :])) ** 2, axis=2)
+        if pen:
+            p1 = 2 * np.einsum('fij,fik,fkj->f', La.conj(), PhPa, dL).real
+            p2 = drive2(dL, PhPa)
+            ct = ct + rh[:, None] * (d2[act][:, None] + _ALPHA[None, :] * p1[:, None]
+                                     + _ALPHA[None, :] ** 2 * p2[:, None])
         k = ct.argmin(1)
-        cbest = ct[np.arange(act.size), k]
+        cbest = ct[np.arange(na), k]
         t = _ALPHA[k]
         good = cbest < cost[act] * (1 - 1e-12)
         g = act[good]
         L[g] += t[good][:, None, None] * dL[good]
         A[g], s[g], r[g] = _cost_parts(H[g], L[g], la[g], wm[g], floor)
-        gain = np.zeros(act.size)
-        newc = np.sum(r[g] ** 2, axis=1)
+        if pen:
+            d2[g] = drive2(L[g], PhP[g])
+        gain = np.zeros(na)
+        newc = np.sum(r[g] ** 2, axis=1) + rho[g] * d2[g]
         gain[good] = (cost[g] - newc) / np.maximum(cost[g], 1e-300)
         cost[g] = newc
         la_ = lam[act]
