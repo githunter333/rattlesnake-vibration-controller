@@ -26,6 +26,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Dict
 import multiprocessing as mp
+import time
 import multiprocessing.synchronize  # pylint: disable=unused-import
 
 import netCDF4 as nc
@@ -128,6 +129,13 @@ class StreamingProcess(AbstractMessageProcess):
         self.stream_variable = "time_data"
         self.stream_dimension = "time_samples"
         self.stream_index = 0
+        self.last_sync = 0.0
+
+    # Seconds between flushes of the stream file to disk. A control law that
+    # reads the stream while the test runs (control_laws/network_random) only
+    # sees what has been flushed; without this, HDF5 keeps the newest samples
+    # and the file's sizes in memory until the file is closed.
+    sync_interval = 0.5
 
     def initialize(self, data):
         """
@@ -163,6 +171,8 @@ class StreamingProcess(AbstractMessageProcess):
         save_rattlesnake_to_netcdf(
             self.netcdf_handle, hardware_metadata, environment_metadata_dict
         )
+        self.netcdf_handle.sync()
+        self.last_sync = time.monotonic()
 
         self.set_ready()
 
@@ -182,6 +192,10 @@ class StreamingProcess(AbstractMessageProcess):
             self.netcdf_handle.dimensions[self.stream_dimension].size, None, None
         )
         self.netcdf_handle.variables[self.stream_variable][:, timesteps] = test_data
+        now = time.monotonic()
+        if now - self.last_sync >= self.sync_interval:
+            self.netcdf_handle.sync()
+            self.last_sync = now
 
     def create_new_stream(self, data):  # pylint: disable=unused-argument
         """Creates a new stream in the streaming file"""
