@@ -1,0 +1,5 @@
+# On top of Rattlesnake's own requirements.txt (numpy, scipy, netCDF4 ...)
+h5py
+torch
+# optional: scikit-learn (cva_nn loads it before torch when present, to
+# avoid an OpenMP clash); matplotlib and pytest for the offline test
