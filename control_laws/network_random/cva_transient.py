@@ -74,6 +74,19 @@ def h1_frf(u, y, fs: float, nperseg: int):
     return H
 
 
+def frf_on_signal_grid(H, n):
+    """An FRF (n_f, out, in) on another line spacing, re-sampled to the
+    rfft lines of an n-sample signal through its impulse response (the
+    same way Rattlesnake's pseudoinverse law does)."""
+    h = np.fft.irfft(H, axis=0)
+    m = h.shape[0]
+    if m >= n:
+        h = h[:n]
+    else:
+        h = np.concatenate([h, np.zeros((n - m,) + h.shape[1:])], axis=0)
+    return np.fft.rfft(h, axis=0)
+
+
 def _pinv_lines(H, reg: float = 1e-3, weights=None):
     """Regularised inverse G (n_f, n_in, n_out) per line:
     (H^H W H + eps I)^-1 H^H W, eps = reg * ||sqrt(W) H||^2 / n_in."""

@@ -1365,6 +1365,13 @@ class TransientEnvironment(AbstractSysIdEnvironment):
             self.test_level,self.repeat = data
             self.log('Starting Environment')
             self.siggen_shutdown_achieved = False
+            # Class control laws may re-solve the drive for the new test level
+            # (e.g. a nonlinear model); a no-op for laws without the method.
+            if (self.control_function_type == 2
+                    and hasattr(self.control_function,'set_test_level')):
+                new_drive = self.control_function.set_test_level(self.test_level)
+                if new_drive is not None:
+                    self.next_drive = new_drive
             # Set up the signal generation
             self.queue_container.signal_generation_command_queue.put(
                 self.environment_name,
