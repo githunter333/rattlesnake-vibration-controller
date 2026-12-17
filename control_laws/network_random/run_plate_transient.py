@@ -208,7 +208,7 @@ def table(out):
              f"prediction of the reference from its own drive (waveform error): FRF "
              f"{out['prediction']['frf']:.3f}, network model {out['prediction']['network']:.3f}",
              '',
-             'waveform error ||y - r|| / ||r|| over all 24 controls, by shot at 0 dB',
+             f'waveform error ||y - r|| / ||r|| over all {out["r"].shape[0]} controls, by shot at 0 dB',
              'shot      ' + ' '.join(f'{k + 1:6d}' for k in range(n))]
     for law, d in out['shots'].items():
         lines.append(f'{law:9s} ' + ' '.join(f'{e:6.3f}' for e in d['err']))
