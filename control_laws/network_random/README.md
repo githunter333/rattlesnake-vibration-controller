@@ -42,6 +42,19 @@ in this folder so the law runs from the Rattlesnake repo alone.
      All parameters are listed at the top of `cva_rattlesnake.py`;
      `mode = frf` runs the FRF-only version for comparison.
 
+   **The fast FRF law alone** (the random law chosen for 12 x 24 plants) needs
+   no stream and no torch, only numpy and scipy:
+
+         mode = frf
+         fs = 16384
+         log = /Users/me/tests/run1_frf_law.log
+
+   Turn on *Update transfer function during control*: the law then solves on
+   the FRF Rattlesnake measures over each new average (`frf_update = 1`, the
+   default), so the FRF follows the plant as the level changes, and the
+   model mismatch is reset at each new level. Only the controlled lines (those
+   with a specification) are solved; every other line gets a zero drive.
+
 At system identification the law takes the identification record from the
 stream and trains the network on a worker thread (Rattlesnake keeps running on
 the FRF law meanwhile). During control each new level's record updates the

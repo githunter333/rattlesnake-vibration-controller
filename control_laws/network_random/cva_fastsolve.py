@@ -142,29 +142,32 @@ def asd_drive_fast(Hf, asd, weights=None, iters: int = 100,
     asd = np.asarray(asd, float)
     n_f, n_out, n_in = Hf.shape
     w = np.ones(n_out) if weights is None else np.asarray(weights, float)
-    Syy = np.zeros((n_f, n_out, n_out), complex)
-    Syy[:, range(n_out), range(n_out)] = asd
-    cold = cpsd_drive_fast(Hf, Syy, weights=weights)
+    Suu = np.zeros((n_f, n_in, n_in), complex)
+    # only the controlled lines (a target and a nonzero FRF) are solved;
+    # every other line keeps a zero drive
+    live = np.flatnonzero(np.any(asd > 0, axis=1)
+                          & np.any(np.abs(Hf) > 0, axis=(1, 2)))
+    Hl, al = Hf[live], asd[live]
+    Syy = np.zeros((len(live), n_out, n_out), complex)
+    Syy[:, range(n_out), range(n_out)] = al
+    cold = cpsd_drive_fast(Hl, Syy, weights=weights)
     if start is None:
         start = cold
     else:
         # a start from another FRF or target can be far worse than the
         # pseudo-inverse: keep, line by line, whichever fits better
-        start = np.asarray(start)
+        start = np.asarray(start)[live]
         def fit(S):
-            y = np.einsum('foi,fij,foj->fo', Hf, S, Hf.conj()).real
-            on = asd > 0
-            e = np.where(on, np.log10(np.maximum(y, floor) / np.where(on, asd, 1)), 0)
+            y = np.einsum('foi,fij,foj->fo', Hl, S, Hl.conj()).real
+            on = al > 0
+            e = np.where(on, np.log10(np.maximum(y, floor) / np.where(on, al, 1)), 0)
             return np.sum((w * e) ** 2, axis=1)
         start = np.where((fit(cold) < fit(start))[:, None, None], cold, start)
-    Suu = np.zeros((n_f, n_in, n_in), complex)
-    live = np.flatnonzero(np.any(asd > 0, axis=1)
-                          & np.any(np.abs(Hf) > 0, axis=(1, 2)))
     costs = np.zeros(iters + 1) if history else None
     for c0 in range(0, len(live), chunk):
         idx = live[c0:c0 + chunk]
         P, Pinv, _ = drive_basis(Hf[idx], cond)
-        K0 = Pinv @ start[idx] @ _cT(Pinv)
+        K0 = Pinv @ start[c0:c0 + chunk] @ _cT(Pinv)
         rho = None
         if drive_weight > 0:
             sref = asd[idx].sum(1) / np.sum(np.abs(Hf[idx]) ** 2, axis=(1, 2))
