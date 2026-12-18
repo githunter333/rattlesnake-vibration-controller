@@ -95,6 +95,14 @@ parameters" box), one per line, key = value:
     drive_weight    fast solver: penalty on drive power (default 1e-3;
                     0 fits the ASDs regardless of drive)
     frf_iters       fast solver: most iterations per solve (default 100)
+    frf_update      1 (default) to solve the FRF law on the FRF Rattlesnake
+                    passes with each new average: with "Update transfer
+                    function during control" on, that is the FRF measured
+                    at the running level, so the FRF follows the level as
+                    it changes. 0 keeps the identification FRF throughout.
+                    The model mismatch is reset at each new level while
+                    the FRF is updated. Only the FRF law (mode = frf, or
+                    the fallback) solves on it.
     blocking        1 to do the work inside control() (tests; default 0)
     log             a file the law writes its log to (default: print only)
 """
@@ -117,7 +125,8 @@ DEFAULTS = dict(stream='', sysid_stream='', control_rows='', drive_rows='', mode
                 epochs='60', mode='network', blocking='0', log='',
                 frames='64', lr='0.02', lr_corr='0.01', seg='256',
                 settle='192', update_epochs='30', frf_solver='fast',
-                cond='1e-4', drive_weight='1e-3', frf_iters='100')
+                cond='1e-4', drive_weight='1e-3', frf_iters='100',
+                frf_update='1')
 
 
 def parse_parameters(text: str) -> dict:
@@ -266,6 +275,7 @@ class HybridRandomControl:
         self.level_key = None
         self.test_level_db = None           # from Rattlesnake, if it says
         self.fallback = self.mode == 'frf'
+        self.frf_update = p['frf_update'] == '1'
         self.history = []                   # one dict per control step
         self._lock = threading.Lock()
         self._busy = False
@@ -336,7 +346,9 @@ class HybridRandomControl:
         if ready and not self._busy:
             self._fresh = 0
             meas = (np.asarray(last_response_cpsd),
-                    np.asarray(last_output_cpsd))
+                    np.asarray(last_output_cpsd),
+                    None if transfer_function is None
+                    else np.array(transfer_function))
             self._run(self._step, meas)
         with self._lock:
             return self.out
@@ -412,7 +424,7 @@ class HybridRandomControl:
 
     def _step(self, meas):
         from cva_replicate import free_run_record
-        Syy_n, Suu_n = meas
+        Syy_n, Suu_n, frf_now = meas
         rec = None
         if self.source is not None:
             sec = (float(self.p['record']) if self.p['record'] else
@@ -469,6 +481,10 @@ class HybridRandomControl:
             self.records[key] = rec
         net = (has_net and not self.fallback
                and (rec is not None or self.test_level_db is not None))
+        if not net and self.frf_update and frf_now is not None:
+            self._take_frf(frf_now)
+            if new_level and not has_net:
+                self.logm[:] = 0.0            # new level, new mismatch
 
         # measured (physical) and the model's prediction for the drive
         # actually applied
@@ -543,6 +559,27 @@ class HybridRandomControl:
                                      **kw)
         self.S_phys, self.f_phys = S, fS
         return interp_cpsd(S, fS, f) / lv2
+
+    def _take_frf(self, frf):
+        """Use the FRF Rattlesnake measured over the average just taken
+        (its lines with no data, NaN or all zero, keep the FRF they had)."""
+        if frf.shape != self.frf.shape:
+            self.log(f'FRF of shape {frf.shape} passed, {self.frf.shape} '
+                     'expected; FRF not updated')
+            return
+        ok = (np.all(np.isfinite(frf), axis=(1, 2))
+              & np.any(np.abs(frf) > 0, axis=(1, 2)))
+        b = self.band & ok
+        if not b.any():
+            return
+        old = self.frf[b]
+        change = (np.linalg.norm((frf[b] - old).ravel())
+                  / (np.linalg.norm(old.ravel()) + 1e-30))
+        frf_new = self.frf.copy()
+        frf_new[ok] = frf[ok]
+        self.frf = frf_new
+        self.log(f'FRF updated from Rattlesnake: {100 * change:.1f} % change '
+                 'on the controlled lines')
 
     def _frf_solution(self):
         """The FRF law's drive at 0 dB: the linear best fit of the ASDs,
