@@ -50,6 +50,11 @@ def write_profile(a):
     rnd = book['Random']
     rnd['B13'], rnd['B14'], rnd['B15'] = str(REPO / a.law), a.function, a.params or None
     rnd['B34'] = str(HERE / 'barc_response_spec.npz')
+    if a.controls != 48:                    # every (48 / n)th accelerometer, as in run_plate_ramp.py
+        rnd['B34'] = str(cut_spec(a.controls))
+        keep = list(range(0, 48, 48 // a.controls))[:a.controls]
+        for col in range(2, 2 + 48):
+            rnd.cell(16, col).value = 13 + keep[col - 2] if col - 2 < len(keep) else None
     step, stop = SCHEDULES[a.schedule]
     events = [(0, 'Random', 'Adjust Test Level', -12), (60, 'Random', 'Adjust Test Level', -12),
               (60, 'Random', 'Start Environment', None), (60, 'Global', 'Start Streaming', None)]
@@ -64,6 +69,22 @@ def write_profile(a):
     book.save(xlsx)
     print('profile', xlsx)
     return xlsx, HERE / 'runs' / f'{name}.nc4', stop + 4
+
+
+def cut_spec(n):
+    """The BARC specification at every (48 / n)th control accelerometer, written beside the full one."""
+    import numpy as np
+    out = HERE / f'barc_response_spec_{n}.npz'
+    if not out.exists():
+        s = dict(np.load(HERE / 'barc_response_spec.npz'))
+        k = np.arange(0, 48, 48 // n)[:n]
+        s['cpsd'] = s['cpsd'][:, k][:, :, k]
+        s['held'], s['coordinate'] = s['held'][np.ix_(k, k)], s['coordinate'][np.ix_(k, k)]
+        s['dof'] = s['dof'][k]
+        for w in ('warning_lower', 'warning_upper', 'abort_lower', 'abort_upper'):
+            s[w] = s[w][:, k]
+        np.savez(out, **s)
+    return out
 
 
 def run_headless(xlsx, nc4, wait):
@@ -138,6 +159,7 @@ if __name__ == '__main__':                  # required: macOS starts Rattlesnake
     p.add_argument('--function', default='optimal_diagonal_control_fast')
     p.add_argument('--params', default='')
     p.add_argument('--name', default='')
+    p.add_argument('--controls', type=int, default=48, help='48, or 24 for every 2nd accelerometer')
     p.add_argument('--gui', action='store_true')
     a = p.parse_args()
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
