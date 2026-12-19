@@ -146,6 +146,11 @@ def run_gui():
     if hasattr(app.styleHints(), 'setColorScheme'):        # readable on a Mac in Dark mode
         app.styleHints().setColorScheme(QtCore.Qt.ColorScheme.Light)
     app.setStyle('Fusion')
+    from qtpy import QtGui                 # Rattlesnake disables the run-tab lists while a test runs;
+    pal = app.palette()                     # Fusion's pale disabled text is unreadable there
+    for role in (QtGui.QPalette.Text, QtGui.QPalette.WindowText, QtGui.QPalette.ButtonText):
+        pal.setColor(QtGui.QPalette.Disabled, role, QtGui.QColor(70, 70, 70))
+    app.setPalette(pal)
     with build_rattlesnake_app(RattlesnakeController()) as (_, ui, app):
         ui.show()
         app.exec_()

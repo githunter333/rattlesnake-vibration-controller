@@ -104,6 +104,10 @@ parameters" box), one per line, key = value:
                     the FRF is updated. Only the FRF law (mode = frf, or
                     the fallback) solves on it.
     blocking        1 to do the work inside control() (tests; default 0)
+    dump            a file stem: each control step writes <stem>_NNN.npz with
+                    the measured and target ASDs (physical level), the drive
+                    ASDs applied and the next drive ASDs, for plotting
+                    (examples/rc_plate/plot_law_dumps.py); default off
     log             a file the law writes its log to (default: print only)
 """
 from __future__ import annotations
@@ -126,7 +130,7 @@ DEFAULTS = dict(stream='', sysid_stream='', control_rows='', drive_rows='', mode
                 frames='64', lr='0.02', lr_corr='0.01', seg='256',
                 settle='192', update_epochs='30', frf_solver='fast',
                 cond='1e-4', drive_weight='1e-3', frf_iters='100',
-                frf_update='1')
+                frf_update='1', dump='')
 
 
 def parse_parameters(text: str) -> dict:
@@ -524,6 +528,19 @@ class HybridRandomControl:
                                      * self.df)
         H['seconds'] = time.time() - t0
         self.history.append(H)
+        if self.p['dump']:
+            try:
+                np.savez(f"{self.p['dump']}_{len(self.history):03d}.npz",
+                         f=self.f, band=self.band, level_db=lv_db,
+                         time=time.time(), asd_measured=P_meas,
+                         asd_target=self.asd * lv2,
+                         drive_asd_applied=np.real(
+                             np.einsum('fii->fi', Suu_phys)),
+                         drive_asd_next=np.real(
+                             np.einsum('fii->fi', out)) * lv2,
+                         rms_db=db_err)
+            except OSError as e:
+                self.log(f'dump failed: {e!r}')
         with self._lock:
             self.out = out
             self._fresh = 0       # frames so far were taken on the old drive
