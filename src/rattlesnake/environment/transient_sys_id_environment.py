@@ -1195,6 +1195,9 @@ class TransientEnvironment(SysIdEnvironment):
             )
             self.log("Starting Environment")
             self.siggen_shutdown_achieved = False
+            # The buffers below are new, so a position found in the last run means nothing here;
+            # left over, it made every other shot "found previously" and skipped its control.
+            self.last_signal_found = None
             # Class control laws may re-solve the drive for the new test level
             # (e.g. a nonlinear model); a no-op for laws without the method.
             if self.control_function_type == 2 and hasattr(

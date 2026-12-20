@@ -68,3 +68,5 @@ src/rattlesnake/_commit.py
 examples/rc_plate/barc_response_spec.npz
 examples/rc_plate/runs/
 examples/rc_plate/models/*_softening.csv
+examples/rc_plate/barc_response_spec_*.npz
+examples/rc_plate/transient_target_*.npz

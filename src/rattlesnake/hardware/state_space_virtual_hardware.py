@@ -55,6 +55,7 @@ from rattlesnake.hardware.abstract_hardware import (
     HardwareOutput,
 )
 from rattlesnake.utilities import flush_queue, RattlesnakeError
+from rattlesnake.hardware.cubic_modal import CubicModalIntegrator
 from rattlesnake.hardware.hardware_utilities import Channel, HardwareType
 from rattlesnake.user_interface.ui_utilities import HardwareAssistModules
 
@@ -408,6 +409,9 @@ class StateSpaceAcquisition(HardwareAcquisition):
         self.times = None
         self.state = np.zeros(data["A"].shape[0])
         self.softening = None
+        # cubic_qt etc.: instantaneous modal softening integrated sample by sample (cubic_modal.py)
+        self.cubic_data = dict(data) if "cubic_qt" in data else None
+        self.cubic = None
         if "softening_fraction" in data:
             self.load_softening(data, test_data.hardware_file)
         # optional white measurement noise (RMS in response units) on the response channels only
@@ -531,6 +535,10 @@ class StateSpaceAcquisition(HardwareAcquisition):
             test_data.sample_rate * self.integration_oversample
         )
         self.frame_time = test_data.samples_per_read / test_data.sample_rate
+        if self.cubic_data is not None:
+            self.cubic = CubicModalIntegrator(
+                self.cubic_data, test_data.sample_rate * self.integration_oversample
+            )
         self.acquisition_delay = test_data.samples_per_write / test_data.output_oversample
 
     def start(self):
@@ -538,6 +546,8 @@ class StateSpaceAcquisition(HardwareAcquisition):
 
         For the synthetic case, it simply initializes the state of the system to zero"""
         self.state[:] = 0
+        if self.cubic is not None:
+            self.cubic.reset()
         if self.softening is not None:
             self.reset_softening()
 
@@ -589,11 +599,16 @@ class StateSpaceAcquisition(HardwareAcquisition):
         # buffer because it will be the next force sample we use
         self.force_buffer = self.force_buffer[self.times.size - 1 :]
 
-        _, sys_out, x_out = signal.lsim(self.system, this_force, self.times, self.state)
-
-        self.state[:] = x_out[-1]
-        if self.softening is not None:
-            self.soften(x_out)
+        if self.cubic is not None:
+            # one more output column, as lsim gives, so the slicing below is the same
+            sys_out = np.concatenate(
+                (self.cubic.run(this_force), np.zeros((self.system.C.shape[0], 1))), axis=1
+            ).T
+        else:
+            _, sys_out, x_out = signal.lsim(self.system, this_force, self.times, self.state)
+            self.state[:] = x_out[-1]
+            if self.softening is not None:
+                self.soften(x_out)
 
         integration_time = time.time() - start_time
         remaining_time = self.frame_time - integration_time
@@ -626,6 +641,8 @@ class StateSpaceAcquisition(HardwareAcquisition):
 
         This simply sets the state to zero."""
         self.state[:] = 0
+        if self.cubic is not None:
+            self.cubic.reset()
 
     def close(self):
         """Method to close down the hardware"""
